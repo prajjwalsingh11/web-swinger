@@ -41,3 +41,5 @@ long_web/reports/
 logs/
 
 config/command for gemini.txt
+.venv_linux/
+data/_phone_test.json

@@ -1,0 +1,5 @@
+CRON_TZ=Asia/Kolkata
+10 9 * * 1-5 /data/data/com.termux/files/home/run_web.sh watcher
+0 20 * * 1-5 /data/data/com.termux/files/home/run_web.sh digest
+30 20 * * 1-6 /data/data/com.termux/files/home/run_web.sh mb_night
+0 10 * * 0 /data/data/com.termux/files/home/run_web.sh mb_sun
