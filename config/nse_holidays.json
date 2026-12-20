@@ -1,0 +1,62 @@
+{
+  "exchange": "NSE",
+  "segment": "Equity Cash",
+  "note": "2026 remaining official NSE equity holiday + tentative 2027 weekday equity holidays (refresh once NSE issues its official 2027 holiday circular).",
+  "holidays": [
+    {
+      "date": "2026-12-25",
+      "name": "Christmas",
+      "status": "official"
+    },
+    {
+      "date": "2027-01-26",
+      "name": "Republic Day",
+      "status": "tentative"
+    },
+    {
+      "date": "2027-03-10",
+      "name": "Holi / Mahashivratri (Tentative)",
+      "status": "tentative"
+    },
+    {
+      "date": "2027-03-22",
+      "name": "Id-Ul-Fitr / Ramzan Id (Tentative)",
+      "status": "tentative"
+    },
+    {
+      "date": "2027-03-26",
+      "name": "Good Friday",
+      "status": "tentative"
+    },
+    {
+      "date": "2027-04-14",
+      "name": "Dr. Baba Saheb Ambedkar Jayanti",
+      "status": "tentative"
+    },
+    {
+      "date": "2027-04-15",
+      "name": "Shri Ram Navami (Tentative)",
+      "status": "tentative"
+    },
+    {
+      "date": "2027-04-19",
+      "name": "Shri Mahavir Jayanti (Tentative)",
+      "status": "tentative"
+    },
+    {
+      "date": "2027-05-17",
+      "name": "Bakri Id / Id-Ul-Adha (Tentative)",
+      "status": "tentative"
+    },
+    {
+      "date": "2027-06-16",
+      "name": "Moharram (Tentative)",
+      "status": "tentative"
+    },
+    {
+      "date": "2027-10-29",
+      "name": "Diwali Balipratipada (Tentative)",
+      "status": "tentative"
+    }
+  ]
+}

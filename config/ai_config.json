@@ -1,0 +1,11 @@
+{
+  "primary_model": "gemini-4-hydrogen",
+  "fallback_models": [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite"
+  ],
+  "max_candidates": 5,
+  "delay_between_calls_sec": 15,
+  "max_risk_pct": 8.5
+}

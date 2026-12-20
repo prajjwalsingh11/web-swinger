@@ -1,0 +1,43 @@
+# Python / virtual environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Secrets & keys
+config/secrets.json
+.env
+*.pem
+*.key
+
+# Local personal trades, alerts, watcher state & offsets
+data/positions.csv
+data/active_alerts.json
+data/watcher_state.json
+data/telegram_offset.json
+
+# Databases & runtime data caches (WebSwinger daily engine)
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/raw/
+data/scans/
+data/charts/
+data/prompts/
+data/reports/
+reports/
+
+# Long-Web Multibagger engine local DB, caches & reports
+long_web/data/
+long_web/reports/
+
+# Logs
+logs/
+
+config/command for gemini.txt

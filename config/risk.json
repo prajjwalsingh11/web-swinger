@@ -1,0 +1,8 @@
+{
+  "trading_capital": 50000,
+  "risk_per_trade_pct": 1.0,
+  "max_position_pct": 20.0,
+  "max_portfolio_heat_pct": 5.0,
+  "max_per_sector": 2,
+  "observation_mode": true
+}
