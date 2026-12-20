@@ -450,15 +450,23 @@ def _handle_check(
 ) -> str:
     """Instant meeting-latency check: is SYMBOL still in the buy zone, extended, or blocked?"""
     if len(parts) < 2:
-        return "Usage: <code>/check SYMBOL</code> (e.g. <code>/check MCX</code>)"
-
-    sym = parts[1].strip().upper()
-    if sym.endswith(".NS") or sym.endswith(".BO"):
-        sym = sym[:-3]
+        return "Usage: <code>/check SYMBOL</code> (e.g. <code>/check MCX</code> or <code>/check krishna defence</code>)"
 
     from web_swing.position_manager import load_active_alerts_file, load_risk_config
+    from web_swing.symbol_resolver import format_resolution_prompt_html, resolve_symbol
 
     alerts_data = load_active_alerts_file(alerts_path) if alerts_path.exists() else {"alerts": []}
+    watched_set = {str(a.get("symbol") or "").strip().upper() for a in (alerts_data.get("alerts") or []) if a.get("symbol")}
+    raw_query = " ".join(parts[1:]).strip()  # SPRINT1_CHECK_RESOLVER
+    res = resolve_symbol(raw_query, preferred_symbols=watched_set)
+    if res.get("status") != "resolved":
+        return format_resolution_prompt_html(res, cmd="/check")
+    sym = res["symbol"]
+    resolved_banner = (
+        f"🔎 <i>Matched \"{html.escape(raw_query)}\" → <b>{html.escape(sym)}</b> ({html.escape(res.get('name') or sym)})</i>\n"
+        if not res.get("exact")
+        else ""
+    )
     risk_cfg = load_risk_config(risk_path)
     match = next(
         (a for a in (alerts_data.get("alerts") or []) if str(a.get("symbol") or "").strip().upper() == sym),
@@ -485,7 +493,7 @@ def _handle_check(
     if match is None:
         if ltp_f is None:
             return f"ℹ️ <b>{html.escape(sym)}</b> is not on today's watchlist, and live quote fetch failed."
-        return (
+        return resolved_banner + (
             f"ℹ️ <b>CHECK: {html.escape(sym)}</b> — Not on today's watchlist.\n"
             f"Live LTP: <b>₹{ltp_f:,.2f}</b> (use <code>/sim {html.escape(sym)}</code> for 3Y DNA)."
         )
@@ -534,7 +542,7 @@ def _handle_check(
             f"Live sized qty: <b>{live_qty} sh</b> (Risk ~₹{live_qty * per_share_risk:,.0f})."
         )
 
-    return "\n".join(
+    return resolved_banner + "\n".join(
         [
             header,
             summary,
@@ -595,10 +603,18 @@ def handle_telegram_command(
         )
     if cmd == "/sim":
         if len(parts) < 2:
-            return "Usage: <code>/sim SYMBOL</code> (e.g. <code>/sim MCX</code>)"
-        sym = parts[1].strip().upper()
-        if sym.endswith(".NS") or sym.endswith(".BO"):
-            sym = sym[:-3]
+            return "Usage: <code>/sim SYMBOL</code> (e.g. <code>/sim MCX</code> or <code>/sim krishna defence</code>)"
+        from web_swing.symbol_resolver import format_resolution_prompt_html, resolve_symbol
+        raw_query = " ".join(parts[1:]).strip()  # SPRINT1_SIM_RESOLVER
+        res = resolve_symbol(raw_query)
+        if res.get("status") != "resolved":
+            return format_resolution_prompt_html(res, cmd="/sim")
+        sym = res["symbol"]
+        sim_banner = (
+            f"🔎 <i>Matched \"{html.escape(raw_query)}\" → <b>{html.escape(sym)}</b> ({html.escape(res.get('name') or sym)})</i>\n"
+            if not res.get("exact")
+            else ""
+        )
         try:
             sim_res = simulate_stock(sym)
             total = int(sim_res.get("total_trades") or 0)
@@ -620,12 +636,12 @@ def handle_telegram_command(
             bull_s = f"WR {sim_res['bull_win_rate_pct']:.0f}% / {sim_res['bull_avg_r']:+.2f}R (n={bull_n})" if bull_n > 0 else "none"
             bear_s = f"WR {sim_res['bear_win_rate_pct']:.0f}% / {sim_res['bear_avg_r']:+.2f}R (n={bear_n})" if bear_n > 0 else "none"
             if total == 0:
-                return (
+                return sim_banner + (
                     f"🧬 <b>3Y CHECK: {html.escape(sym)}</b>\n"
                     f"{verdict}\n\n"
                     f"📋 <b>Proof:</b> Bars: {int(sim_res.get('bars') or 0)} | Breakouts: 0"
                 )
-            return "\n".join(
+            return sim_banner + "\n".join(
                 [
                     f"{icon} <b>3Y CHECK: {html.escape(sym)} — {html.escape(dna_tag)}</b>",
                     verdict,
