@@ -52,6 +52,7 @@ def _format_help_reply() -> str:
         [
             "<b>🕷️ WebSwinger Bot Commands</b>",
             "- <code>/status</code> — Live Market Mood, alerts &amp; open P&amp;L",
+            "- <code>/check SYMBOL</code> — Live chase check (Buy Zone / Extended / Wait)",
             "- <code>/buy SYMBOL PRICE QTY</code> — Log OPEN trade with GTT SL/T1",
             "- <code>/add SYMBOL PRICE QTY</code> — Pyramid into OPEN trade &amp; trail SL",
             "- <code>/sell SYMBOL PRICE QTY|all</code> — Log partial/full exit to ledger",
@@ -440,6 +441,109 @@ def _handle_paper(parts: list[str], risk_path: Path) -> str:
     return f"⚙️ Observation/Paper mode set to <b>{label}</b>."
 
 
+def _handle_check(
+    parts: list[str],
+    alerts_path: Path,
+    risk_path: Path,
+    quote_fetcher: Optional[Callable[[list[str]], dict[str, dict[str, Any]]]] = None,
+    raw_dir: Path = Path("data/raw"),
+) -> str:
+    """Instant meeting-latency check: is SYMBOL still in the buy zone, extended, or blocked?"""
+    if len(parts) < 2:
+        return "Usage: <code>/check SYMBOL</code> (e.g. <code>/check MCX</code>)"
+
+    sym = parts[1].strip().upper()
+    if sym.endswith(".NS") or sym.endswith(".BO"):
+        sym = sym[:-3]
+
+    from web_swing.position_manager import load_active_alerts_file, load_risk_config
+
+    alerts_data = load_active_alerts_file(alerts_path) if alerts_path.exists() else {"alerts": []}
+    risk_cfg = load_risk_config(risk_path)
+    match = next(
+        (a for a in (alerts_data.get("alerts") or []) if str(a.get("symbol") or "").strip().upper() == sym),
+        None,
+    )
+
+    quotes: dict[str, dict[str, Any]] = {}
+    if quote_fetcher is not None:
+        try:
+            quotes = quote_fetcher([sym]) or {}
+        except Exception:
+            quotes = {}
+    if not quotes:
+        try:
+            from web_swing.live_watcher import fetch_live_quotes
+            quotes, _ = fetch_live_quotes([sym], raw_dir=raw_dir)
+        except Exception:
+            quotes = {}
+
+    q = quotes.get(sym) or {}
+    ltp = q.get("ltp") or q.get("last_price") or q.get("price")
+    ltp_f = float(ltp) if ltp is not None else None
+
+    if match is None:
+        if ltp_f is None:
+            return f"ℹ️ <b>{html.escape(sym)}</b> is not on today's watchlist, and live quote fetch failed."
+        return (
+            f"ℹ️ <b>CHECK: {html.escape(sym)}</b> — Not on today's watchlist.\n"
+            f"Live LTP: <b>₹{ltp_f:,.2f}</b> (use <code>/sim {html.escape(sym)}</code> for 3Y DNA)."
+        )
+
+    if match.get("shield_blocked"):
+        reason = str(match.get("shield_reason") or "Pre-Market Shield block")
+        return (
+            f"🛡️ <b>CHECK: {html.escape(sym)} — BLOCKED TODAY</b>\n"
+            f"Skip this trade: {html.escape(reason)}"
+        )
+
+    trig = float(match.get("entry_trigger") or 0.0)
+    max_chase = float(match.get("max_chase_price") or 0.0)
+    hard_sl = float(match.get("hard_sl") or 0.0)
+    t1 = float(match.get("target_1") or 0.0)
+
+    if ltp_f is None:
+        return (
+            f"⚠️ <b>CHECK: {html.escape(sym)}</b> — Could not fetch live price right now.\n"
+            f"📋 <b>Proof:</b> Trigger ₹{trig:,.2f} | Max Chase ₹{max_chase:,.2f} | SL ₹{hard_sl:,.2f}"
+        )
+
+    capital = float(risk_cfg.get("trading_capital", 50000.0))
+    risk_pct = float(risk_cfg.get("risk_per_trade_pct", 1.0))
+    max_pos_pct = float(risk_cfg.get("max_position_pct", 20.0))
+    risk_budget = capital * (risk_pct / 100.0)
+    max_pos_rs = capital * (max_pos_pct / 100.0)
+    per_share_risk = max(ltp_f - hard_sl, 0.01)
+    live_qty = min(int(risk_budget // per_share_risk), int(max_pos_rs // max(ltp_f, 0.01)))
+    live_qty = max(live_qty, 0)
+
+    if ltp_f < trig:
+        gap_pct = ((trig - ltp_f) / trig) * 100.0 if trig > 0 else 0.0
+        header = f"⏳ <b>CHECK: {html.escape(sym)} — WAIT (BELOW TRIGGER)</b>"
+        summary = f"Still <b>{gap_pct:.2f}%</b> below buy trigger ₹{trig:,.2f}. Wait for breakout confirmation."
+    elif max_chase > 0 and ltp_f > max_chase:
+        ext_pct = ((ltp_f - max_chase) / max_chase) * 100.0
+        header = f"⛔ <b>CHECK: {html.escape(sym)} — EXTENDED (SKIP)</b>"
+        summary = f"Price is <b>+{ext_pct:.2f}%</b> above max chase ₹{max_chase:,.2f}. Do not chase late."
+    else:
+        above_pct = ((ltp_f - trig) / trig) * 100.0 if trig > 0 else 0.0
+        room_pct = ((max_chase - ltp_f) / ltp_f) * 100.0 if max_chase > 0 and ltp_f > 0 else 0.0
+        header = f"🟢 <b>CHECK: {html.escape(sym)} — STILL IN BUY ZONE</b>"
+        summary = (
+            f"Live price is +{above_pct:.2f}% above trigger ({room_pct:.2f}% room left to max chase). "
+            f"Live sized qty: <b>{live_qty} sh</b> (Risk ~₹{live_qty * per_share_risk:,.0f})."
+        )
+
+    return "\n".join(
+        [
+            header,
+            summary,
+            "",
+            f"📋 <b>Proof:</b> LTP ₹{ltp_f:,.2f} | Trigger ₹{trig:,.2f} | Max Chase ₹{max_chase:,.2f} | SL ₹{hard_sl:,.2f} | T1 ₹{t1:,.2f}",
+        ]
+    )
+
+
 def handle_telegram_command(
     text: str,
     now_dt: datetime,
@@ -481,6 +585,14 @@ def handle_telegram_command(
         return _handle_sl(parts, positions_path=positions_path)
     if cmd == "/paper":
         return _handle_paper(parts, risk_path=risk_path)
+    if cmd == "/check":
+        return _handle_check(
+            parts,
+            alerts_path=alerts_path,
+            risk_path=risk_path,
+            quote_fetcher=quote_fetcher,
+            raw_dir=raw_dir,
+        )
     if cmd == "/sim":
         if len(parts) < 2:
             return "Usage: <code>/sim SYMBOL</code> (e.g. <code>/sim MCX</code>)"
@@ -620,6 +732,7 @@ def poll_telegram_commands(
 
 TELEGRAM_MENU_COMMANDS = [
     {"command": "status", "description": "Live Market Mood, active alerts & open positions"},
+    {"command": "check", "description": "Live chase check (Buy Zone / Extended / Wait)"},
     {"command": "buy", "description": "Log new fill: /buy SYMBOL PRICE QTY"},
     {"command": "add", "description": "Pyramid/accumulate: /add SYMBOL PRICE QTY"},
     {"command": "sell", "description": "Partial or full exit: /sell SYMBOL PRICE QTY|all"},

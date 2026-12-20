@@ -394,6 +394,35 @@ def _compute_portfolio_heat(
     return open_heat_rs, heat_pct, sector_counts
 
 
+def _get_local_ip() -> str:
+    """Return local LAN/Wi-Fi IPv4 address for SSH telemetry (never fails)."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return str(s.getsockname()[0])
+    except Exception:
+        return "unknown"
+
+
+def _load_fifo_locked_symbols(holdings_path: Path = Path("data/long_holdings.csv")) -> set[str]:
+    """Load open long_web holdings to block conflicting short-term swing entries."""
+    import csv as _csv
+    if not holdings_path.exists():
+        return set()
+    locked: set[str] = set()
+    try:
+        with holdings_path.open("r", encoding="utf-8", newline="") as f:
+            for row in _csv.DictReader(f):
+                sym = str(row.get("symbol") or "").strip().upper()
+                status = str(row.get("status") or "OPEN").strip().upper()
+                if sym and status in ("", "OPEN", "HOLD", "ACTIVE"):
+                    locked.add(sym)
+    except Exception:
+        return set()
+    return locked
+
+
 def evaluate_buy_alerts(
     alerts: list[dict[str, Any]],
     quotes: dict[str, dict[str, Any]],
@@ -435,10 +464,17 @@ def evaluate_buy_alerts(
     expected_frac = max(0.15, min(1.0, elapsed_min / SESSION_TOTAL_MINUTES))
 
     alerts_state = day_state.setdefault("alerts", {})
+    fifo_locked_syms = _load_fifo_locked_symbols()  # SPRINT1_SHIELD_GATE
 
     for alert in alerts:
         sym = str(alert.get("symbol") or "").strip().upper()
         if not sym:
+            continue
+        if alert.get("shield_blocked"):
+            print(f"      -> [SHIELD BLOCK] {sym}: {alert.get('shield_reason') or 'Blocked by Pre-Market Shield'}")
+            continue
+        if sym in fifo_locked_syms:
+            print(f"      -> [FIFO LOCK] {sym}: Held in data/long_holdings.csv — skipping swing alert.")
             continue
         sym_state = alerts_state.setdefault(
             sym,
@@ -795,13 +831,21 @@ def run_cycle(
             f"<b>Market Mood:</b> {plain_mood}",
             f"Watching <b>{len(alerts)}</b> stock(s) for breakouts &amp; managing <b>{len(open_positions)}</b> open trade(s).",
         ]
+        fifo_locked_hb = _load_fifo_locked_symbols()
         if alerts:
             hb_lines.append("")
             for a in alerts:
-                hb_lines.append(
-                    f"• <b>{html.escape(str(a.get('symbol', '')))}</b>: "
-                    f"Alert starts above ₹{float(a.get('entry_trigger') or 0):.2f}, skip above ₹{float(a.get('max_chase_price') or 0):.2f}"
-                )
+                a_sym = str(a.get('symbol', '')).strip().upper()
+                if a.get("shield_blocked") or a_sym in fifo_locked_hb:
+                    blk = a.get("shield_reason") or "FIFO_LOCK (long_web)"
+                    hb_lines.append(
+                        f"• <b>{html.escape(a_sym)}</b>: 🛡️ <i>BLOCKED ({html.escape(str(blk)[:70])})</i>"
+                    )
+                else:
+                    hb_lines.append(
+                        f"• <b>{html.escape(a_sym)}</b>: "
+                        f"Alert starts above ₹{float(a.get('entry_trigger') or 0):.2f}, skip above ₹{float(a.get('max_chase_price') or 0):.2f}"
+                    )
         if open_positions:
             hb_lines.append("")
             for p in open_positions:
@@ -812,7 +856,7 @@ def run_cycle(
         hb_lines.extend(
             [
                 "",
-                f"📋 <b>Proof:</b> {html.escape(today_str)} | Regime: {html.escape(regime)} | {html.escape(format_mood_compact(mood_data))} | Open Heat: ₹{open_heat_rs:,.0f} ({open_heat_pct:.1f}% of ₹{capital:,.0f})",
+                f"📋 <b>Proof:</b> {html.escape(today_str)} | Regime: {html.escape(regime)} | {html.escape(format_mood_compact(mood_data))} | Open Heat: ₹{open_heat_rs:,.0f} ({open_heat_pct:.1f}% of ₹{capital:,.0f}) | Node IP: {html.escape(_get_local_ip())}",
             ]
         )
         _emit_alert("\n".join(hb_lines), secrets, dry_run=dry_run, no_telegram=no_telegram)

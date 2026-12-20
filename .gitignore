@@ -43,3 +43,5 @@ logs/
 config/command for gemini.txt
 .venv_linux/
 data/_phone_test.json
+data/long_holdings.csv
+data/backups/

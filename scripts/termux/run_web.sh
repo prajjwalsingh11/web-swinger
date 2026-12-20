@@ -6,11 +6,31 @@ TODAY=$(TZ=Asia/Kolkata date +%F)
 LOG="$HOME/web-swinger/logs/${JOB}_${TODAY}.log"
 
 case "$JOB" in
-  watcher)  CMD=".venv_linux/bin/python -u web_swing/live_watcher.py" ;;
-  digest)   CMD=".venv_linux/bin/python -u web_digest.py" ;;
-  mb_night) CMD=".venv_linux/bin/python -u long_web/mb_scanner.py --batch-size 40" ;;
-  mb_sun)   CMD=".venv_linux/bin/python -u long_web/mb_scanner.py --batch-size 20 --send-weekly-digest" ;;
-  *) echo "Usage: $0 {watcher|digest|mb_night|mb_sun}" >&2; exit 1 ;;
+  premarket) CMD=".venv_linux/bin/python -u web_swing/premarket_shield.py" ;;
+  watcher)   CMD=".venv_linux/bin/python -u web_swing/live_watcher.py" ;;
+  digest)    CMD=".venv_linux/bin/python -u web_digest.py" ;;
+  mb_night)  CMD=".venv_linux/bin/python -u long_web/mb_scanner.py --batch-size 40" ;;
+  mb_sun)    CMD=".venv_linux/bin/python -u long_web/mb_scanner.py --batch-size 20 --send-weekly-digest" ;;
+  maint)     CMD=".venv_linux/bin/python -u web_swing/db_maintenance.py" ;;
+  *) echo "Usage: $0 {premarket|watcher|digest|mb_night|mb_sun|maint}" >&2; exit 1 ;;
 esac
 
 proot-distro login ubuntu --bind "$HOME/web-swinger:/opt/web-swinger" -- bash -lc "cd /opt/web-swinger && TZ=Asia/Kolkata $CMD" >> "$LOG" 2>&1
+RC=$?
+
+if [ "$RC" -ne 0 ]; then
+  proot-distro login ubuntu --bind "$HOME/web-swinger:/opt/web-swinger" -- bash -lc "cd /opt/web-swinger && .venv_linux/bin/python -c '
+import html, json, pathlib, requests
+sec = json.loads(pathlib.Path(\"config/secrets.json\").read_text(encoding=\"utf-8\"))
+tok, cid = sec.get(\"telegram_bot_token\", \"\").strip(), str(sec.get(\"telegram_chat_id\", \"\")).strip()
+tail = \"\".join(pathlib.Path(\"logs/${JOB}_${TODAY}.log\").read_text(encoding=\"utf-8\", errors=\"replace\").splitlines(True)[-10:])
+if tok and cid:
+    requests.post(
+        f\"https://api.telegram.org/bot{tok}/sendMessage\",
+        json={\"chat_id\": cid, \"parse_mode\": \"HTML\", \"text\": f\"🚨 <b>WEBSWINGER JOB FAILED: ${JOB} (exit ${RC})</b>\\n<pre>{html.escape(tail[-1200:])}</pre>\"},
+        timeout=15,
+    )
+'" >/dev/null 2>&1 || true
+fi
+
+exit "$RC"
