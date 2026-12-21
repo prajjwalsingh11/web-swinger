@@ -574,3 +574,181 @@ def evaluate_personal_desk_alerts(
                 )
 
     return alerts_out
+def _unlock_long_holding_fifo(
+    symbol: str,
+    holdings_csv: Path = DEFAULT_LONG_HOLDINGS_CSV,
+) -> bool:
+    """Mark a symbol MIGRATED_SWING in data/long_holdings.csv so FIFO protection lifts cleanly."""
+    if not holdings_csv.exists():
+        return False
+    sym = symbol.strip().upper()
+    rows: list[dict[str, str]] = []
+    fieldnames = ["symbol", "qty", "avg_price", "buy_date", "broker", "status", "notes"]
+    changed = False
+    try:
+        with holdings_csv.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames:
+                fieldnames = list(reader.fieldnames)
+            for row in reader:
+                if str(row.get("symbol") or "").strip().upper() == sym and str(row.get("status") or "").strip().upper() in ("OPEN", ""):
+                    row["status"] = "MIGRATED_SWING"
+                    changed = True
+                rows.append(row)
+        if changed:
+            with holdings_csv.open("w", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=fieldnames)
+                w.writeheader()
+                for r in rows:
+                    w.writerow({k: r.get(k, "") for k in fieldnames})
+    except Exception:
+        return False
+    return changed
+
+
+def migrate_position(
+    symbol: str,
+    target_bucket: str,
+    now_dt: datetime,
+    positions_path: Path = ROOT_DIR / "data/positions.csv",
+    desk_path: Path = DEFAULT_DESK_PATH,
+    holdings_csv: Path = DEFAULT_LONG_HOLDINGS_CSV,
+    resolved_name: str = "",
+    exchange: str = "NSE",
+) -> str:
+    """
+    Ledger-safe bucket migration between Swing (positions.csv) and Long-Term (personal_desk.json + FIFO lock).
+    Never writes a fake exit into signal_ledger.db.
+    """
+    from web_swing.position_manager import _to_float, read_positions_table, write_positions_table
+
+    sym = symbol.strip().upper()
+    target = "LONG_TERM" if "LONG" in (target_bucket or "").upper() else "SWING"
+    comments, pos_rows = read_positions_table(positions_path)
+    open_idx = next(
+        (
+            i
+            for i, r in enumerate(pos_rows)
+            if str(r.get("symbol") or "").strip().upper() == sym
+            and str(r.get("status") or "").strip().upper() in ("OPEN", "")
+        ),
+        None,
+    )
+    desk = load_personal_desk(desk_path)
+    desk_item = (desk.get("items") or {}).get(sym)
+
+    # --- DIRECTION A: Swing (positions.csv) -> Long-Term (personal_desk + FIFO lock) ---
+    if target == "LONG_TERM":
+        if open_idx is not None:
+            row = pos_rows.pop(open_idx)
+            write_positions_table(positions_path, comments, pos_rows)
+
+            entry_px = _to_float(row.get("entry_price"))
+            qty_f = _to_float(row.get("qty"))
+            qty_i = int(round(qty_f)) if qty_f is not None and qty_f > 0 else None
+            notes = str(row.get("notes") or "").strip() or f"Migrated from swing book ({row.get('entry_date') or now_dt.strftime('%Y-%m-%d')})"
+
+            item, reply = add_or_update_desk_item(
+                symbol=sym,
+                name=resolved_name or (desk_item.get("name") if desk_item else sym),
+                exchange=exchange,
+                relation="HOLDING",
+                horizon="LONG_TERM",
+                avg_price=entry_px,
+                qty=qty_i,
+                thesis=notes,
+                desk_path=desk_path,
+            )
+            # Ensure custom holdings_csv path is synced if non-default (tests)
+            if holdings_csv != DEFAULT_LONG_HOLDINGS_CSV:
+                _sync_long_holdings_fifo_lock(load_personal_desk(desk_path), holdings_csv=holdings_csv)
+
+            return (
+                f"🔀 <b>MIGRATED TO LONG-TERM: {html.escape(sym)}</b>\n"
+                f"• Removed from <code>positions.csv</code> (swing heat freed; <code>signal_ledger.db</code> untouched)\n"
+                f"• FIFO-locked in <code>long_holdings.csv</code>\n\n"
+                + reply
+            )
+
+        if desk_item is not None:
+            desk_item["horizon"] = "LONG_TERM"
+            desk_item["updated_at"] = _now_ist_str()
+            metrics = compute_history_backed_levels(sym, horizon="LONG_TERM", avg_price=desk_item.get("avg_price"))
+            if metrics.get("ok"):
+                desk_item["levels"] = metrics["levels"]
+                desk_item["dna_tag"] = metrics.get("dna_tag")
+            save_personal_desk(desk, desk_path)
+            _sync_long_holdings_fifo_lock(desk, holdings_csv=holdings_csv)
+            return f"🔀 <b>Updated {html.escape(sym)} → LONG_TERM</b> on your Personal Desk (FIFO-locked if held).\n\n" + review_stock_html(sym, desk_path=desk_path)
+
+        return (
+            f"❓ <b>{html.escape(sym)}</b> is not an open trade in <code>positions.csv</code> or on your Personal Desk.\n"
+            f"To add it directly, text: <i>\"I hold {html.escape(sym)} at PRICE for long term\"</i>."
+        )
+
+    # --- DIRECTION B: Long-Term (personal_desk) -> Swing (positions.csv) ---
+    if open_idx is not None:
+        return f"ℹ️ <b>{html.escape(sym)}</b> is already an OPEN swing trade in <code>positions.csv</code>."
+
+    if desk_item is None:
+        return (
+            f"❓ <b>{html.escape(sym)}</b> is not on your Personal Desk.\n"
+            f"To log a new swing trade, use <code>/buy {html.escape(sym)} PRICE QTY</code>."
+        )
+
+    avg_px = _to_float(desk_item.get("avg_price"))
+    qty_f = _to_float(desk_item.get("qty"))
+    qty_i = int(round(qty_f)) if qty_f is not None and qty_f > 0 else 0
+
+    if desk_item.get("relation") != "HOLDING" or not avg_px or avg_px <= 0 or qty_i <= 0:
+        # Watchlist item or missing cost/qty -> keep on desk as SWING watchlist
+        desk_item["horizon"] = "SWING"
+        desk_item["updated_at"] = _now_ist_str()
+        metrics = compute_history_backed_levels(sym, horizon="SWING", avg_price=avg_px)
+        if metrics.get("ok"):
+            desk_item["levels"] = metrics["levels"]
+        save_personal_desk(desk, desk_path)
+        return (
+            f"🔀 <b>Updated {html.escape(sym)} → SWING</b> on your Personal Desk.\n"
+            f"<i>(Kept on desk because it's a watchlist item or missing avg price/qty for positions.csv.)</i>"
+        )
+
+    # Compute history-backed swing SL & Target (fallback to -3% / +12%)
+    metrics = compute_history_backed_levels(sym, horizon="SWING", avg_price=avg_px)
+    lv = metrics.get("levels") if metrics.get("ok") else {}
+    hard_sl = float(lv.get("hard_sl") or round(avg_px * 0.97, 2))
+    trail_sl = float(lv.get("trail_sl_eod") or round(avg_px * 0.965, 2))
+    target1 = float(lv.get("target_1") or round(avg_px * 1.12, 2))
+    if hard_sl >= avg_px * 0.995:
+        hard_sl = round(avg_px * 0.96, 2)
+    if target1 <= avg_px * 1.03:
+        target1 = round(avg_px * 1.12, 2)
+
+    new_row = {
+        "symbol": sym,
+        "entry_date": str(desk_item.get("added_at") or now_dt.strftime("%Y-%m-%d"))[:10],
+        "entry_price": f"{avg_px:.2f}",
+        "qty": str(qty_i),
+        "hard_sl": f"{hard_sl:.2f}",
+        "trail_sl_eod": f"{trail_sl:.2f}",
+        "target_1": f"{target1:.2f}",
+        "trail_ma": "10EMA",
+        "status": "OPEN",
+        "notes": f"Migrated from Long-Term desk",
+    }
+    pos_rows.append(new_row)
+    write_positions_table(positions_path, comments, pos_rows)
+
+    del desk["items"][sym]
+    save_personal_desk(desk, desk_path)
+    unlocked = _unlock_long_holding_fifo(sym, holdings_csv=holdings_csv)
+
+    return "\n".join(
+        [
+            f"🔀 <b>MIGRATED TO SWING: {html.escape(sym)}</b>",
+            f"• Added to <code>positions.csv</code>: <b>{qty_i} sh @ ₹{avg_px:,.2f}</b>",
+            f"• History-Adjusted SL: <b>₹{hard_sl:,.2f}</b> | EOD Trail: ₹{trail_sl:,.2f} | Target 1: <b>₹{target1:,.2f}</b>",
+            f"• Removed from Personal Desk" + (" &amp; unlocked in <code>long_holdings.csv</code>" if unlocked else ""),
+            f"• Adjust levels anytime with <code>/sl {html.escape(sym)} HARD_SL [TRAIL_SL]</code>",
+        ]
+    )

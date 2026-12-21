@@ -208,6 +208,27 @@ def handle_natural_message(
     if re.search(r"\b(my\s+desk|my\s+watchlist|my\s+holdings|show\s+desk|list\s+watchlist|list\s+holdings)\b", low):
         return list_desk_summary_html()
 
+    # FEAT1_NATURAL_MIGRATE: Natural bucket migration ("move FRONTSP to long term" / "shift X to swing")
+    if re.search(r"\b(migrate|move|shift|transfer|convert|switch)\b", low):
+        hor_target = _extract_horizon(low)
+        if hor_target in ("LONG_TERM", "SWING"):
+            q = re.sub(r"\b(migrate|move|shift|transfer|convert|switch)\b", " ", msg, flags=re.IGNORECASE)
+            q = _clean_stock_phrase(q)
+            if q:
+                bucket_word = "long" if hor_target == "LONG_TERM" else "swing"
+                return command_dispatcher(
+                    text=f"/migrate {q} {bucket_word}",
+                    now_dt=now_dt,
+                    alerts_path=alerts_path,
+                    positions_path=positions_path,
+                    risk_path=risk_path,
+                    ledger_db=ledger_db,
+                    state_data=state_data,
+                    mood_data=mood_data,
+                    quote_fetcher=quote_fetcher,
+                    raw_dir=raw_dir,
+                )
+
     # Deterministic: Remove from personal desk
     if re.search(r"\b(remove|delete|drop|unwatch)\b", low):
         q = _clean_stock_phrase(msg)

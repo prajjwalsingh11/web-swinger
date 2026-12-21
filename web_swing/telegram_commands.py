@@ -57,6 +57,7 @@ def _format_help_reply() -> str:
             "- <code>/desk</code> — View/manage personal SWING &amp; LONG_TERM holdings/watchlist",
             "- <code>/postmortem</code> — Live signal win rate &amp; post-tax expectancy",
             "- <code>/ipo [allot NAME QTY]</code> — Mainboard IPOs, Expected Gains &amp; allotment tracker",
+            "- <code>/migrate SYMBOL long|swing</code> — Move holding cleanly between Swing &amp; Long-Term (ledger-safe)",
             "💬 <i>Or just chat naturally (typos OK): e.g. \"I hold BEL at 290 for long term\"</i>",
             "- <code>/buy SYMBOL PRICE QTY</code> — Log OPEN trade with GTT SL/T1",
             "- <code>/add SYMBOL PRICE QTY</code> — Pyramid into OPEN trade &amp; trail SL",
@@ -647,6 +648,34 @@ def handle_telegram_command(
             else ""
         )
         return banner + review_stock_html(sym)
+    if cmd == "/migrate":
+        if len(parts) < 3:
+            return "Usage: <code>/migrate SYMBOL long|swing</code> (e.g. <code>/migrate FRONTSP long</code>)"
+        from web_swing.personal_desk import migrate_position
+        from web_swing.symbol_resolver import format_resolution_prompt_html, resolve_symbol
+        target_tok = parts[-1].strip().lower()
+        if target_tok in ("term", "lt") and len(parts) >= 4 and parts[-2].lower() == "long":
+            target_bucket = "LONG_TERM"
+            raw_q = " ".join(parts[1:-2]).strip()
+        elif "long" in target_tok or target_tok == "lt":
+            target_bucket = "LONG_TERM"
+            raw_q = " ".join(parts[1:-1]).strip()
+        elif "swing" in target_tok or target_tok == "st":
+            target_bucket = "SWING"
+            raw_q = " ".join(parts[1:-1]).strip()
+        else:
+            return "❌ Specify target bucket: <code>long</code> or <code>swing</code> (e.g. <code>/migrate FRONTSP long</code>)."
+        res = resolve_symbol(raw_q)
+        if res.get("status") != "resolved":
+            return format_resolution_prompt_html(res, cmd="/migrate")
+        return migrate_position(
+            symbol=res["symbol"],
+            target_bucket=target_bucket,
+            now_dt=now_dt,
+            positions_path=positions_path,
+            resolved_name=res.get("name") or res["symbol"],
+            exchange=res.get("exchange") or "NSE",
+        )
     if cmd == "/desk":
         from web_swing.personal_desk import list_desk_summary_html, remove_desk_item, set_desk_horizon
         from web_swing.symbol_resolver import resolve_symbol
@@ -820,6 +849,7 @@ TELEGRAM_MENU_COMMANDS = [
     {"command": "desk", "description": "Personal SWING & LONG_TERM holdings/watchlist"},
     {"command": "postmortem", "description": "Weekly signal win-rate & post-tax expectancy"},
     {"command": "ipo", "description": "Mainboard IPOs, Expected Gains & allotment tracker"},
+    {"command": "migrate", "description": "Move holding between Swing book and Long-Term desk"},
     {"command": "buy", "description": "Log new fill: /buy SYMBOL PRICE QTY"},
     {"command": "add", "description": "Pyramid/accumulate: /add SYMBOL PRICE QTY"},
     {"command": "sell", "description": "Partial or full exit: /sell SYMBOL PRICE QTY|all"},
