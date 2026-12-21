@@ -188,6 +188,23 @@ def handle_natural_message(
     if re.search(r"\b(postmortem|post\s*-?\s*mortem|performance|win\s*rate|ledger|accuracy)\b", low):
         return build_weekly_postmortem_html(ledger_db=ledger_db, risk_path=risk_path)
 
+    # SPRINT3_IPO_NATURAL: Opt-in allotment & active Mainboard IPO queries
+    if re.search(r"\b(allot\w*|got\s+allotment)\b", low):
+        from web_swing.ipo_desk import mark_ipo_allotment
+        px, qty = _extract_price_and_qty(msg)
+        ipo_name = re.sub(
+            r"\b(i|got|received|have|my|the|in|for|ipo|allot\w*|shares?|sh|qty|\d+)\b",
+            " ",
+            msg,
+            flags=re.IGNORECASE,
+        )
+        ipo_name = re.sub(r"\s+", " ", ipo_name).strip(" ,.-?!")
+        if ipo_name:
+            return mark_ipo_allotment(ipo_name, qty=qty or 0, price=px or 0.0)
+    if re.search(r"\b(ipos?|gmp|expected\s+gains?)\b", low):
+        from web_swing.ipo_desk import list_active_ipos_html
+        return list_active_ipos_html(sync_first=True)
+
     if re.search(r"\b(my\s+desk|my\s+watchlist|my\s+holdings|show\s+desk|list\s+watchlist|list\s+holdings)\b", low):
         return list_desk_summary_html()
 

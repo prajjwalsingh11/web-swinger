@@ -2,6 +2,7 @@ CRON_TZ=Asia/Kolkata
 45 8 * * 1-5 /data/data/com.termux/files/home/run_web.sh premarket
 10 9 * * 1-5 /data/data/com.termux/files/home/run_web.sh watcher
 46 15 * * 1-5 /data/data/com.termux/files/home/run_web.sh cas_check
+30 18 * * 1-5 /data/data/com.termux/files/home/run_web.sh ipo_brief
 0 20 * * 1-5 /data/data/com.termux/files/home/run_web.sh digest
 30 20 * * 1-6 /data/data/com.termux/files/home/run_web.sh mb_night
 30 21 * * 1-6 /data/data/com.termux/files/home/run_web.sh maint

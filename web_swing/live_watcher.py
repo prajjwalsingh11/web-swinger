@@ -944,6 +944,14 @@ def run_cycle(
         except Exception as exc:
             print(f"      -> [WARN] Time-stop check failed: {exc}")
 
+    # SPRINT3_IPO_LISTING_ENGINE: 09:45 AM+ IEP & 10:00 AM+ Live IPO Listing Calls
+    try:
+        from web_swing.ipo_desk import evaluate_listing_day_ipos
+        for ipo_msg in evaluate_listing_day_ipos(now_dt=now_dt, mood_data=mood_data, day_state=day_state):
+            _emit_alert(ipo_msg, secrets, dry_run=dry_run, no_telegram=no_telegram)
+    except Exception as exc:
+        print(f"      -> [WARN] IPO listing-day check failed: {exc}")
+
     evaluate_buy_alerts(
         alerts=alerts,
         quotes=quotes,

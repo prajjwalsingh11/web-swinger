@@ -9,12 +9,13 @@ case "$JOB" in
   premarket)  CMD=".venv_linux/bin/python -u web_swing/premarket_shield.py" ;;
   watcher)    CMD=".venv_linux/bin/python -u web_swing/live_watcher.py" ;;
   cas_check)  CMD=".venv_linux/bin/python -u web_swing/portfolio_governor.py --cas-check" ;;
+  ipo_brief)  CMD=".venv_linux/bin/python -u web_swing/ipo_desk.py" ;;
   digest)     CMD=".venv_linux/bin/python -u web_digest.py" ;;
   mb_night)   CMD=".venv_linux/bin/python -u long_web/mb_scanner.py --batch-size 40" ;;
   mb_sun)     CMD=".venv_linux/bin/python -u long_web/mb_scanner.py --batch-size 20 --send-weekly-digest" ;;
   postmortem) CMD=".venv_linux/bin/python -u web_swing/portfolio_governor.py --postmortem" ;;
   maint)      CMD=".venv_linux/bin/python -u web_swing/db_maintenance.py" ;;
-  *) echo "Usage: $0 {premarket|watcher|cas_check|digest|mb_night|mb_sun|postmortem|maint}" >&2; exit 1 ;;
+  *) echo "Usage: $0 {premarket|watcher|cas_check|ipo_brief|digest|mb_night|mb_sun|postmortem|maint}" >&2; exit 1 ;;
 esac
 
 proot-distro login ubuntu --bind "$HOME/web-swinger:/opt/web-swinger" -- bash -lc "cd /opt/web-swinger && TZ=Asia/Kolkata $CMD" >> "$LOG" 2>&1
@@ -28,7 +29,7 @@ tok, cid = sec.get(\"telegram_bot_token\", \"\").strip(), str(sec.get(\"telegram
 tail = \"\".join(pathlib.Path(\"logs/${JOB}_${TODAY}.log\").read_text(encoding=\"utf-8\", errors=\"replace\").splitlines(True)[-10:])
 if tok and cid:
     requests.post(
-        f\"[https://api.telegram.org/bot](https://api.telegram.org/bot){tok}/sendMessage\",
+        f\"https://api.telegram.org/bot{tok}/sendMessage\",
         json={\"chat_id\": cid, \"parse_mode\": \"HTML\", \"text\": f\"🚨 <b>WEBSWINGER JOB FAILED: ${JOB} (exit ${RC})</b>\\n<pre>{html.escape(tail[-1200:])}</pre>\"},
         timeout=15,
     )

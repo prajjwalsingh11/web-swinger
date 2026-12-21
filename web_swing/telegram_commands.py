@@ -56,6 +56,7 @@ def _format_help_reply() -> str:
             "- <code>/review SYMBOL</code> — Fundamental + history/volume stock review",
             "- <code>/desk</code> — View/manage personal SWING &amp; LONG_TERM holdings/watchlist",
             "- <code>/postmortem</code> — Live signal win rate &amp; post-tax expectancy",
+            "- <code>/ipo [allot NAME QTY]</code> — Mainboard IPOs, Expected Gains &amp; allotment tracker",
             "💬 <i>Or just chat naturally (typos OK): e.g. \"I hold BEL at 290 for long term\"</i>",
             "- <code>/buy SYMBOL PRICE QTY</code> — Log OPEN trade with GTT SL/T1",
             "- <code>/add SYMBOL PRICE QTY</code> — Pyramid into OPEN trade &amp; trail SL",
@@ -618,6 +619,16 @@ def handle_telegram_command(
     if cmd == "/postmortem":
         from web_swing.portfolio_governor import build_weekly_postmortem_html
         return build_weekly_postmortem_html(ledger_db=ledger_db, risk_path=risk_path)
+    if cmd == "/ipo":
+        from web_swing.ipo_desk import list_active_ipos_html, mark_ipo_allotment
+        if len(parts) == 1:
+            return list_active_ipos_html(sync_first=True)
+        sub = parts[1].lower()
+        if sub in ("allot", "allotted", "allotment") and len(parts) >= 3:
+            qty_val = int(parts[-1]) if (len(parts) >= 4 and parts[-1].isdigit()) else 0
+            name_tokens = parts[2:-1] if qty_val > 0 else parts[2:]
+            return mark_ipo_allotment(" ".join(name_tokens), qty=qty_val)
+        return list_active_ipos_html(sync_first=True)
     if cmd == "/review":
         if len(parts) < 2:
             return "Usage: <code>/review SYMBOL</code> (e.g. <code>/review krishna defence</code> or <code>/review 500325</code>)"
@@ -806,6 +817,7 @@ TELEGRAM_MENU_COMMANDS = [
     {"command": "review", "description": "Fundamental + history/volume stock review"},
     {"command": "desk", "description": "Personal SWING & LONG_TERM holdings/watchlist"},
     {"command": "postmortem", "description": "Weekly signal win-rate & post-tax expectancy"},
+    {"command": "ipo", "description": "Mainboard IPOs, Expected Gains & allotment tracker"},
     {"command": "buy", "description": "Log new fill: /buy SYMBOL PRICE QTY"},
     {"command": "add", "description": "Pyramid/accumulate: /add SYMBOL PRICE QTY"},
     {"command": "sell", "description": "Partial or full exit: /sell SYMBOL PRICE QTY|all"},
