@@ -440,6 +440,31 @@ def evaluate_buy_alerts(
     instant_confirm: bool = False,
 ) -> None:
     """Evaluate BUY alerts with Market Mood Gate, Anti-Snake 2-stage confirmation, and Risk Caps."""
+    # POLISH_MACRO_AND_THROTTLE: Hard-mute on HIGH "NO NEW" macro days; halve sizing on HIGH event or equity-curve throttle
+    _macro_half_size = False
+    _gov_reason = ""
+    try:
+        from web_swing.breadth_and_macro import get_macro_events_for_date
+        for _ev in get_macro_events_for_date(now_dt.date()):
+            if _ev.get("when") == "TODAY" and str(_ev.get("severity") or "").upper() == "HIGH":
+                _act = str(_ev.get("action") or "").upper()
+                if "NO NEW" in _act:
+                    print(f"      -> [MACRO GATE] {_ev.get('title')} — Muting all new BUY alerts today.")
+                    if not day_state.get("MACRO_MUTE_NOTIFIED"):
+                        day_state["MACRO_MUTE_NOTIFIED"] = True
+                        _emit_alert(
+                            f"🛑 <b>MACRO EVENT LOCK — PAUSING NEW BUYS</b>\n"
+                            f"{html.escape(str(_ev.get('title') or ''))}: {html.escape(str(_ev.get('action') or ''))}",
+                            secrets,
+                            dry_run=dry_run,
+                            no_telegram=no_telegram,
+                        )
+                    return
+                _macro_half_size = True
+                _gov_reason = f"Macro half-size ({_ev.get('title')})"
+    except Exception:
+        pass
+
     mood_state = str(mood_data.get("mood_state") or "BULLISH").upper()
     if mood_state == "RISK_OFF":
         print(f"      -> [MOOD GATE] {format_mood_compact(mood_data)} — Muting all new BUY alerts.")
@@ -453,8 +478,24 @@ def evaluate_buy_alerts(
             _emit_alert(msg, secrets, dry_run=dry_run, no_telegram=no_telegram)
         return
 
+    # POLISH_APPLY_SIZE_MULT: Enforce real 50% sizing multiplier inside evaluate_buy_alerts
+    risk_cfg = dict(risk_cfg)
+    _gov_size_mult = 0.5 if _macro_half_size else 1.0
+    try:
+        from web_swing.portfolio_governor import get_equity_curve_throttle
+        _thr = get_equity_curve_throttle(risk_cfg=risk_cfg)
+        if _thr.get("throttled"):
+            _gov_size_mult = 0.5
+            _gov_reason = str(_thr.get("reason") or "Equity-curve 50% throttle")
+    except Exception:
+        pass
+    if _gov_size_mult < 1.0:
+        risk_cfg["risk_per_trade_pct"] = float(risk_cfg.get("risk_per_trade_pct", 1.0)) * _gov_size_mult
+        risk_cfg["max_position_pct"] = float(risk_cfg.get("max_position_pct", 20.0)) * _gov_size_mult
+        print(f"      -> [GOVERNOR] Applying {_gov_size_mult:.1f}x sizing multiplier: {_gov_reason}")
+
     capital = float(risk_cfg.get("trading_capital", 500000.0))
-    max_heat_pct = float(risk_cfg.get("max_portfolio_heat_pct", 5.0))
+    max_heat_pct = float(risk_cfg.get("max_portfolio_heat_pct", 5.0)) * _gov_size_mult
     max_per_sector = int(round(float(risk_cfg.get("max_per_sector", 2.0))))
     obs_mode = bool(risk_cfg.get("observation_mode", True))
 
@@ -468,6 +509,21 @@ def evaluate_buy_alerts(
     fifo_locked_syms = _load_fifo_locked_symbols()  # SPRINT1_SHIELD_GATE
 
     for alert in alerts:
+        alert = dict(alert)  # POLISH_SCALE_ALERT_DICT
+        if _gov_size_mult < 1.0:
+            for _qk in ("qty", "suggested_qty", "shares", "position_size"):
+                if alert.get(_qk) is not None:
+                    try:
+                        _qv = int(round(float(alert[_qk]) * _gov_size_mult))
+                        alert[_qk] = max(1, _qv) if float(alert[_qk]) >= 2 else _qv
+                    except Exception:
+                        pass
+            for _rk in ("risk_rs", "risk_amount"):
+                if alert.get(_rk) is not None:
+                    try:
+                        alert[_rk] = round(float(alert[_rk]) * _gov_size_mult, 2)
+                    except Exception:
+                        pass
         sym = str(alert.get("symbol") or "").strip().upper()
         if not sym:
             continue
@@ -709,6 +765,9 @@ def evaluate_buy_alerts(
             f"      -> {sym}: BUY_FIRED [cycles={sym_state['armed_cycles']}] "
             f"(LTP=₹{ltp:.2f}, Range={strength_pct}%, RVOL={rvol_str}, Sector={sec_pct_s.strip() or 'N/A'})"
         )
+        # POLISH_CARD_GOV_BANNER
+        if _gov_size_mult < 1.0 and _gov_reason:
+            card_html = f"⚙️ <b>GOVERNOR 50% SIZE THROTTLE:</b> {html.escape(_gov_reason)}\n\n" + card_html
         _emit_alert(card_html, secrets, dry_run=dry_run, no_telegram=no_telegram, photo_path=chart_path)
 
 
@@ -874,7 +933,7 @@ def run_cycle(
             thr = get_equity_curve_throttle(risk_cfg=risk_cfg)
             if thr.get("throttled"):
                 hb_lines.append(f"⚙️ <b>Exposure Governor:</b> {html.escape(thr['reason'])}")
-            b_line = format_3tier_breadth_line(compute_3tier_breadth(include_remote_indices=False))
+            b_line = format_3tier_breadth_line(compute_3tier_breadth(include_remote_indices=True))
             b_suffix = f" | {html.escape(b_line)}" if b_line else ""
         except Exception:
             b_suffix = ""

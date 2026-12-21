@@ -1,0 +1,7 @@
+{
+  "notes": "Best-effort public HTML sources for Expected Gains (GMP) and IPO anchor/financial context. Leave blank or update URLs if a site changes layout or adds login walls.",
+  "expected_gains_urls": [
+    "https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/"
+  ],
+  "anchor_pdf_extract_max_pages": 6
+}

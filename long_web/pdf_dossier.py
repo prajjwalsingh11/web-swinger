@@ -421,6 +421,14 @@ def run_pillar6_dossiers(
                         "model_used": model_used,
                     },
                 )
+                # POLISH_WIRE_SAY_DO
+                try:
+                    _gs_txt = str((ext if 'ext' in locals() else {}).get('guidance_summary') or '')
+                    if _gs_txt:
+                        record_and_compare_say_do_guidance(conn, sym, str(doc.get('filing_date') or ''), _gs_txt)
+                except Exception:
+                    pass
+
                 conn.commit()
                 doc_results.append(
                     {

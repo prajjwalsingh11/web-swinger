@@ -16,6 +16,13 @@ TARGET_DBS = [
     Path("data/ohlcv_cache.db"),
     Path("data/signal_ledger.db"),
     Path("long_web/data/multibagger.db"),
+    Path("data/ipo_tracker.db"),
+]
+
+TARGET_FILES = [
+    Path("data/personal_desk.json"),
+    Path("data/positions.csv"),
+    Path("data/long_holdings.csv"),
 ]
 
 
@@ -52,6 +59,11 @@ def backup_sqlite_dbs(
                     src_conn.close()
                 zf.write(dst_tmp, arcname=str(rel_db).replace("\\", "/"))
                 backed_up.append(str(rel_db))
+            for rel_file in TARGET_FILES:
+                f_path = root / rel_file
+                if f_path.exists():
+                    zf.write(f_path, arcname=str(rel_file).replace("\\", "/"))
+                    backed_up.append(str(rel_file))
 
     if not backed_up:
         zip_path.unlink(missing_ok=True)

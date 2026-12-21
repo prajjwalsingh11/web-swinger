@@ -11,6 +11,7 @@ crontab "$REPO_DIR/scripts/termux/webswinger.cron"
 termux-wake-lock || true
 pgrep -x sshd >/dev/null || sshd
 pgrep -x crond >/dev/null || crond
+"$HOME/run_web.sh" tg_watchdog || true
 
-echo "Installed WebSwinger Termux runner, boot script, and IST crontab:"
+echo "Installed WebSwinger Termux runner, boot script, 24/7 E.V. daemon, and IST crontab:"
 crontab -l

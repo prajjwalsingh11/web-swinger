@@ -284,10 +284,34 @@ def build_weekly_postmortem_html(
     return "\n".join(lines)
 
 
+def build_weekly_desk_review_html(
+    desk_path: Path = ROOT_DIR / "data/personal_desk.json",
+) -> str:
+    """Weekly Sunday health summary for all personal LONG_TERM and SWING holdings/watchlist items."""
+    from web_swing.personal_desk import review_stock_html
+
+    desk = load_personal_desk(desk_path)
+    items = desk.get("items") or {}
+    if not items:
+        return ""
+    ordered = sorted(
+        items.items(),
+        key=lambda kv: (0 if kv[1].get("relation") == "HOLDING" else 1, 0 if kv[1].get("horizon") == "LONG_TERM" else 1, kv[0]),
+    )
+    sections = ["📒 <b>Weekly Personal Desk Health Review</b>"]
+    for sym, _ in ordered[:6]:
+        try:
+            sections.append(review_stock_html(sym, desk_path=desk_path))
+        except Exception as exc:
+            sections.append(f"⚠️ Review failed for <b>{html.escape(sym)}</b>: {html.escape(str(exc)[:100])}")
+    return "\n\n".join(sections)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="WebSwinger Portfolio Governor CLI")
     parser.add_argument("--cas-check", action="store_true", help="Run 15:46 IST Post-CAS EOD trail reconciliation")
     parser.add_argument("--postmortem", action="store_true", help="Send/print weekly signal_ledger post-mortem")
+    parser.add_argument("--desk-review", action="store_true", help="Send/print weekly Personal Desk review")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-telegram", action="store_true")
     args = parser.parse_args()
@@ -307,6 +331,23 @@ def main() -> int:
                     json={"chat_id": cid, "text": html_msg, "parse_mode": "HTML"},
                     timeout=15,
                 )
+    if args.desk_review:
+        desk_msg = build_weekly_desk_review_html()
+        if not desk_msg:
+            print("[DESK REVIEW] Personal desk is empty; skipping Telegram send.")
+        elif args.dry_run or args.no_telegram:
+            print(desk_msg)
+        else:
+            sec = load_secrets()
+            tok, cid = (sec.get("telegram_bot_token") or "").strip(), str(sec.get("telegram_chat_id") or "").strip()
+            if tok and cid:
+                # Split cleanly into <=3900-char Telegram chunks
+                for chunk_start in range(0, len(desk_msg), 3800):
+                    requests.post(
+                        f"https://api.telegram.org/bot{tok}/sendMessage",
+                        json={"chat_id": cid, "text": desk_msg[chunk_start:chunk_start + 3800], "parse_mode": "HTML"},
+                        timeout=15,
+                    )
     return 0
 
 

@@ -138,10 +138,20 @@ def run_premarket_shield(
     open_positions = load_open_positions_rows(positions_path) if positions_path.exists() else []
     fifo_locked = load_long_holdings_symbols(long_holdings_path)
 
-    watched_syms = sorted(
+    # POLISH_BSE_DESK_SHIELD: Include Personal Desk items & check BSE .BO filings separately
+    desk_items: dict[str, dict[str, Any]] = {}
+    try:
+        from web_swing.personal_desk import load_personal_desk
+        desk_items = dict((load_personal_desk().get("items") or {}))
+    except Exception:
+        desk_items = {}
+    all_symbols = sorted(
         {str(a.get("symbol") or "").strip().upper() for a in alerts if a.get("symbol")}
         | {str(p.get("symbol") or "").strip().upper() for p in open_positions if p.get("symbol")}
+        | set(desk_items.keys())
     )
+    watched_syms = [s for s in all_symbols if not s.endswith(".BO")]
+    bse_desk_syms = [s for s in all_symbols if s.endswith(".BO")]
 
     event_shield: dict[str, dict[str, Any]] = {}
     announcements: list[dict[str, Any]] = []
@@ -330,6 +340,33 @@ def run_premarket_shield(
         for sym, note in holding_warnings:
             lines.append(f"• <b>{html.escape(sym)}</b>: {html.escape(note)}")
 
+    # POLISH_BSE_FILING_SCAN: Dedicated BSE corporate filing check for .BO holdings/watchlist
+    bse_notes: list[tuple[str, str]] = []
+    if not skip_nse and bse_desk_syms:
+        try:
+            from web_swing.bse_client import fetch_bse_announcements
+            bse_anns_desk = fetch_bse_announcements(days=3 if today.weekday() == 0 else 1)
+            for bsym in bse_desk_syms:
+                bcore = bsym[:-3].upper()
+                bname = str((desk_items.get(bsym) or {}).get("name") or bcore).upper()
+                name_tok = next((t for t in re.findall(r"[A-Z]{4,}", bname) if t not in ("LIMITED", "INDIA", "INDUSTRIES")), "")
+                for ba in bse_anns_desk:
+                    h_sym = str(ba.get("symbol") or "").upper()
+                    h_code = str(ba.get("bse_code") or "").upper()
+                    head = str(ba.get("headline") or "").strip()
+                    if (bcore and (bcore == h_code or bcore in h_sym)) or (name_tok and name_tok in h_sym):
+                        if NEGATIVE_FILING_RE.search(head):
+                            bse_notes.append((bsym, f"RISK: {head[:85]}"))
+                        elif POSITIVE_FILING_RE.search(head):
+                            bse_notes.append((bsym, f"Catalyst: {head[:85]}"))
+        except Exception:
+            pass
+    if bse_notes:
+        lines.append("")
+        lines.append("<b>🏛️ BSE (.BO) Personal Desk Filings</b>")
+        for bsym, bnote in bse_notes[:6]:
+            lines.append(f"• <b>{html.escape(bsym)}</b>: {html.escape(bnote)}")
+
     if open_positions:
         lines.append("")
         lines.append(
@@ -344,7 +381,7 @@ def run_premarket_shield(
         if mac_l:
             lines.append("")
             lines.append(mac_l)
-        br_l = format_3tier_breadth_line(compute_3tier_breadth(include_remote_indices=False))
+        br_l = format_3tier_breadth_line(compute_3tier_breadth(include_remote_indices=True))
         if br_l:
             lines.append(f"🧭 {html.escape(br_l)}")
     except Exception:

@@ -1383,8 +1383,60 @@ def main() -> int:
                 approved_cnt = sum(1 for g in ai_audit_results if g["verdict"] in ("BUY_TRIGGER", "GTT_WATCHLIST"))
                 print(f"      -> AI Audit saved: {ai_audit_path} | Approved: {approved_cnt}/{len(ai_audit_results)} -> {alerts_file}")
 
+    # POLISH_DIGEST_BREADTH_MACRO_PIT
+    _extra_tg_lines: list[str] = []
+    try:
+        from web_swing.breadth_and_macro import compute_3tier_breadth, format_3tier_breadth_line, format_macro_warning_line, get_macro_events_for_date
+        from web_swing.bse_client import fetch_nse_pit_insider_trades
+        _b3 = compute_3tier_breadth(include_remote_indices=True)
+        _b3_line = format_3tier_breadth_line(_b3)
+        _mac_evs = get_macro_events_for_date(trading_date)
+        _mac_line = format_macro_warning_line(_mac_evs)
+        _pit_map = fetch_nse_pit_insider_trades(days=14)
+        _cand_syms = []
+        for _sc in (sniper_candidates or []):
+            _s = str(_sc.get("symbol") or "").strip().upper() if isinstance(_sc, dict) else ""
+            if _s and _s not in _cand_syms:
+                _cand_syms.append(_s)
+        _pit_hits = [
+            f"{_s}: Net ₹{_pit_map[_s]['net_cr']:+.2f} Cr (Buy ₹{_pit_map[_s]['buy_cr']} / Sell ₹{_pit_map[_s]['sell_cr']})"
+            for _s in _cand_syms[:15]
+            if _s in _pit_map
+        ]
+        _md_lines = ["", "## 3-Tier Breadth, Macro & Promoter PIT Footprints"]
+        if _b3_line:
+            _md_lines.append(f"- **Breadth:** {_b3_line}")
+            _extra_tg_lines.append(f"• {html_escape_safe}" if False else f"• {_b3_line}")
+        if _mac_line:
+            _md_lines.append(f"- **Macro / Expiry:** {_mac_line.replace('<b>', '**').replace('</b>', '**')}")
+            _extra_tg_lines.append(_mac_line)
+        for _ph in _pit_hits[:6]:
+            _md_lines.append(f"- **Promoter PIT (14D):** {_ph}")
+            _extra_tg_lines.append(f"• PIT {_ph}")
+        if len(_md_lines) > 2 and report_path.exists():
+            with report_path.open("a", encoding="utf-8") as _rf:
+                _rf.write("\n".join(_md_lines) + "\n")
+    except Exception as _exc:
+        print(f"      -> [WARN] Breadth/Macro/PIT digest enrichment skipped: {_exc}")
+
     if not args.no_telegram:
         print("[TG] Sending evening heartbeat & approved chart alerts...")
+        if _extra_tg_lines:
+            try:
+                import html as _html, requests as _req
+                _tok = (secrets.get("telegram_bot_token") or "").strip()
+                _cid = str(secrets.get("telegram_chat_id") or "").strip()
+                if _tok and _cid:
+                    _msg_lines = ["🧭 <b>Nightly Breadth, Macro &amp; PIT Footprints</b>"]
+                    for _l in _extra_tg_lines:
+                        _msg_lines.append(_l if "<b>" in _l else _html.escape(_l))
+                    _req.post(
+                        f"https://api.telegram.org/bot{_tok}/sendMessage",
+                        json={"chat_id": _cid, "text": "\n".join(_msg_lines)[:3800], "parse_mode": "HTML"},
+                        timeout=15,
+                    )
+            except Exception:
+                pass
         send_evening_heartbeat(
             secrets=secrets,
             run_date=run_date,

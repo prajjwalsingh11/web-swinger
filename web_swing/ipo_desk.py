@@ -1,4 +1,4 @@
-"""Sprint 3A: Mainboard IPO Intelligence, Expected Gains Chart, Opt-In Allotment & Listing-Day Engine."""
+"""Sprint 3A+: Mainboard IPO Intelligence, Auto-Enrichment, Expected Gains Chart, Opt-In Allotment & 09:45 IEP Engine."""
 from __future__ import annotations
 
 import argparse
@@ -6,18 +6,20 @@ import html
 import json
 import re
 import sqlite3
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional
 
 import requests
 
-from web_swing.bse_client import to_yf_ticker
+from web_swing.bse_client import BSE_HEADERS, to_yf_ticker
 from web_swing.notifier import load_secrets
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_IPO_DB = ROOT_DIR / "data/ipo_tracker.db"
 DEFAULT_CHART_DIR = ROOT_DIR / "data/charts/ipo"
+DEFAULT_IPO_SOURCES = ROOT_DIR / "config/ipo_sources.json"
 IST = timezone(timedelta(hours=5, minutes=30))
 
 NSE_HEADERS = {
@@ -26,6 +28,10 @@ NSE_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": "https://www.nseindia.com/market-data/all-upcoming-issues-ipo",
 }
+
+QIB_NAME_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9&\.\-\s]{2,35}?(?:Mutual Fund|Asset Management|MF|FII|Capital|Investments?|Life Insurance|Insurance|Pension|Sovereign|Securities|Goldman Sachs|Morgan Stanley|BlackRock|Vanguard|Fidelity|Nomura|Abu Dhabi|GIC|ICICI Prudential|HDFC|SBI|Nippon|Axis|Kotak|DSP|Mirae|Quant|Parag Parikh))\b"
+)
 
 
 def init_ipo_db(db_path: Path = DEFAULT_IPO_DB) -> sqlite3.Connection:
@@ -52,6 +58,7 @@ def init_ipo_db(db_path: Path = DEFAULT_IPO_DB) -> sqlite3.Connection:
             total_sub REAL DEFAULT 0,
             expected_gain_rs REAL DEFAULT 0,
             expected_gain_pct REAL DEFAULT 0,
+            expected_gains_fetched INTEGER DEFAULT 0,
             anchor_qibs_json TEXT DEFAULT '[]',
             fundamentals_json TEXT DEFAULT '{}',
             allotted INTEGER DEFAULT 0,
@@ -70,6 +77,10 @@ def init_ipo_db(db_path: Path = DEFAULT_IPO_DB) -> sqlite3.Connection:
         );
         """
     )
+    # Safe migration for existing ipo_tracker.db
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(ipos)").fetchall()}
+    if "expected_gains_fetched" not in cols:
+        conn.execute("ALTER TABLE ipos ADD COLUMN expected_gains_fetched INTEGER DEFAULT 0")
     conn.commit()
     return conn
 
@@ -107,10 +118,144 @@ def _parse_nse_date_iso(raw: Any) -> str:
     return s[:10]
 
 
+def _extract_anchor_qibs_from_pdf(pdf_url: str, max_pages: int = 6) -> list[str]:
+    if not pdf_url or not pdf_url.lower().endswith(".pdf"):
+        return []
+    try:
+        from pypdf import PdfReader
+        resp = requests.get(pdf_url, headers=NSE_HEADERS, timeout=20)
+        if not resp.ok or len(resp.content) < 5000 or resp.content[:4] != b"%PDF":
+            return []
+        reader = PdfReader(BytesIO(resp.content))
+        names: list[str] = []
+        seen: set[str] = set()
+        for page in reader.pages[:max_pages]:
+            txt = page.extract_text() or ""
+            for m in QIB_NAME_RE.finditer(txt):
+                cand = re.sub(r"\s+", " ", m.group(1)).strip(" ,.-")
+                k = cand.lower()
+                if len(cand) >= 5 and k not in seen and "anchor" not in k:
+                    seen.add(k)
+                    names.append(cand)
+                if len(names) >= 12:
+                    return names
+        return names
+    except Exception:
+        return []
+
+
+def _enrich_nse_ipo_detail(sess: requests.Session, symbol: str) -> dict[str, Any]:
+    """Pull category-wise subscription and any exposed Anchor PDF URL from NSE ipo-detail API."""
+    out: dict[str, Any] = {"qib_sub": 0.0, "nii_sub": 0.0, "retail_sub": 0.0, "total_sub": 0.0, "anchor_qibs": []}
+    if not symbol:
+        return out
+    try:
+        r = sess.get("https://www.nseindia.com/api/ipo-detail", params={"symbol": symbol}, timeout=12)
+        if not r.ok:
+            return out
+        payload = r.json() or {}
+        bid_rows = payload.get("bidDetails") or payload.get("activeCat") or []
+        if isinstance(bid_rows, list):
+            for br in bid_rows:
+                cat = str(br.get("category") or br.get("srNo") or "").upper()
+                sub = _parse_float(br.get("noOfTime") or br.get("subscription"))
+                if "QIB" in cat and "TOTAL" not in cat:
+                    out["qib_sub"] = max(out["qib_sub"], sub)
+                elif "NII" in cat or "NON INSTITUTIONAL" in cat or "HNI" in cat:
+                    out["nii_sub"] = max(out["nii_sub"], sub)
+                elif "RETAIL" in cat or "RII" in cat:
+                    out["retail_sub"] = max(out["retail_sub"], sub)
+                elif "TOTAL" in cat:
+                    out["total_sub"] = max(out["total_sub"], sub)
+        blob = json.dumps(payload)
+        m_pdf = re.search(r"(https?://[^\"']+(?:anchor|allocation)[^\"']*\.pdf)", blob, re.IGNORECASE)
+        if m_pdf:
+            out["anchor_qibs"] = _extract_anchor_qibs_from_pdf(m_pdf.group(1))
+    except Exception:
+        pass
+    return out
+
+
+def _scrape_public_expected_gains(sources_path: Path = DEFAULT_IPO_SOURCES) -> dict[str, dict[str, float]]:
+    """
+    Best-effort parser over public HTML Expected Gains tables configured in config/ipo_sources.json.
+    Returns {slug_or_clean_name: {"gain_rs": float, "gain_pct": float}}.
+    """
+    results: dict[str, dict[str, float]] = {}
+    if not sources_path.exists():
+        return results
+    try:
+        urls = list((json.loads(sources_path.read_text(encoding="utf-8")) or {}).get("expected_gains_urls") or [])
+    except Exception:
+        urls = []
+
+    hdr = {"User-Agent": NSE_HEADERS["User-Agent"], "Accept": "text/html,*/*"}
+    for url in urls:
+        if not url:
+            continue
+        try:
+            resp = requests.get(url, headers=hdr, timeout=12)
+            if not resp.ok or len(resp.text) < 500:
+                continue
+            for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", resp.text, re.DOTALL | re.IGNORECASE):
+                cells = [re.sub(r"<[^>]+>", " ", c) for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr, re.DOTALL | re.IGNORECASE)]
+                cells = [re.sub(r"\s+", " ", html.unescape(c)).strip() for c in cells]
+                if len(cells) < 3:
+                    continue
+                name_cell = cells[0]
+                if not name_cell or "IPO" in name_cell.upper() and len(name_cell) <= 10:
+                    continue
+                if "SME" in name_cell.upper():
+                    continue
+                row_txt = " | ".join(cells[1:5])
+                m_pct = re.search(r"(-?\d+(?:\.\d+)?)\s*%", row_txt)
+                m_rs = re.search(r"(?:₹|Rs\.?)\s*(-?\d+(?:\.\d+)?)", row_txt)
+                if m_pct or m_rs:
+                    key = _slug_key(re.sub(r"\b(IPO|Mainboard|NSE|BSE)\b", "", name_cell, flags=re.IGNORECASE))
+                    if key and key not in results:
+                        results[key] = {
+                            "gain_rs": float(m_rs.group(1)) if m_rs else 0.0,
+                            "gain_pct": float(m_pct.group(1)) if m_pct else 0.0,
+                        }
+        except Exception:
+            continue
+    return results
+
+
+def _fetch_bse_ipo_fallback() -> dict[str, dict[str, float]]:
+    """Best-effort BSE IPO subscription fallback (may return empty if API requires session/changes)."""
+    out: dict[str, dict[str, float]] = {}
+    try:
+        r = requests.get("https://api.bseindia.com/BseIndiaAPI/api/IPO/w", headers=BSE_HEADERS, timeout=10)
+        if not r.ok:
+            return out
+        rows = r.json()
+        if isinstance(rows, dict):
+            rows = rows.get("Table") or rows.get("data") or []
+        if not isinstance(rows, list):
+            return out
+        for row in rows:
+            name = str(row.get("ScripName") or row.get("CompanyName") or "").strip()
+            if not name or "SME" in name.upper():
+                continue
+            out[_slug_key(name)] = {
+                "total_sub": _parse_float(row.get("Subscription") or row.get("TotalSub")),
+                "qib_sub": _parse_float(row.get("QIB")),
+                "nii_sub": _parse_float(row.get("NII")),
+                "retail_sub": _parse_float(row.get("RII") or row.get("Retail")),
+            }
+    except Exception:
+        pass
+    return out
+
+
 def fetch_nse_mainboard_ipos(timeout: int = 15) -> list[dict[str, Any]]:
-    """Fetch active & upcoming Mainboard IPOs from official NSE public endpoints."""
+    """Fetch active & upcoming Mainboard IPOs from official NSE public endpoints + category detail."""
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    gmp_map = _scrape_public_expected_gains()
+    bse_map = _fetch_bse_ipo_fallback()
+
     try:
         sess = requests.Session()
         sess.headers.update(NSE_HEADERS)
@@ -128,7 +273,6 @@ def fetch_nse_mainboard_ipos(timeout: int = 15) -> list[dict[str, Any]]:
                 rows = payload if isinstance(payload, list) else (payload.get("data") or [])
                 for row in rows:
                     series = str(row.get("series") or row.get("issueType") or "").upper()
-                    # Strictly Mainboard equities (exclude SME / Debt / NCD)
                     if any(k in series for k in ("SME", "DEBT", "NCD", "BOND", "INVIT", "REIT")):
                         continue
                     name = str(row.get("companyName") or row.get("name") or row.get("symbol") or "").strip()
@@ -140,6 +284,39 @@ def fetch_nse_mainboard_ipos(timeout: int = 15) -> list[dict[str, Any]]:
                         continue
                     seen.add(key)
                     p_lo, p_hi = _parse_price_band(row.get("issuePrice") or row.get("priceBand") or "")
+                    qib = _parse_float(row.get("qib"))
+                    nii = _parse_float(row.get("nii"))
+                    rii = _parse_float(row.get("retail"))
+                    tot = _parse_float(row.get("noOfTime") or row.get("totalSubscription"))
+                    anchors: list[str] = []
+
+                    # Enrich category breakdown & Anchor PDF on active issues
+                    if default_status == "OPEN" and sym:
+                        det = _enrich_nse_ipo_detail(sess, sym)
+                        qib = max(qib, det["qib_sub"])
+                        nii = max(nii, det["nii_sub"])
+                        rii = max(rii, det["retail_sub"])
+                        tot = max(tot, det["total_sub"])
+                        anchors = det["anchor_qibs"]
+
+                    # Merge BSE fallback by fuzzy slug prefix if available
+                    name_slug = _slug_key(name)
+                    bse_hit = next((v for bk, v in bse_map.items() if bk and (bk in name_slug or name_slug in bk)), None)
+                    if bse_hit:
+                        qib = max(qib, bse_hit.get("qib_sub", 0.0))
+                        nii = max(nii, bse_hit.get("nii_sub", 0.0))
+                        rii = max(rii, bse_hit.get("retail_sub", 0.0))
+                        tot = max(tot, bse_hit.get("total_sub", 0.0))
+
+                    # Match best-effort Expected Gains (GMP)
+                    gmp_hit = next((v for gk, v in gmp_map.items() if gk and (gk in name_slug or name_slug in gk)), None)
+                    g_rs = gmp_hit["gain_rs"] if gmp_hit else 0.0
+                    g_pct = gmp_hit["gain_pct"] if gmp_hit else 0.0
+                    if g_rs > 0 and g_pct == 0 and p_hi > 0:
+                        g_pct = round((g_rs / p_hi) * 100.0, 2)
+                    elif g_pct > 0 and g_rs == 0 and p_hi > 0:
+                        g_rs = round((g_pct / 100.0) * p_hi, 2)
+
                     items.append(
                         {
                             "ipo_key": key,
@@ -152,10 +329,14 @@ def fetch_nse_mainboard_ipos(timeout: int = 15) -> list[dict[str, Any]]:
                             "open_date": _parse_nse_date_iso(row.get("issueStartDate")),
                             "close_date": _parse_nse_date_iso(row.get("issueEndDate")),
                             "listing_date": _parse_nse_date_iso(row.get("listingDate")),
-                            "total_sub": _parse_float(row.get("noOfTime") or row.get("totalSubscription")),
-                            "qib_sub": _parse_float(row.get("qib")),
-                            "nii_sub": _parse_float(row.get("nii")),
-                            "retail_sub": _parse_float(row.get("retail")),
+                            "total_sub": tot,
+                            "qib_sub": qib,
+                            "nii_sub": nii,
+                            "retail_sub": rii,
+                            "expected_gain_rs": g_rs,
+                            "expected_gain_pct": g_pct,
+                            "expected_gains_fetched": 1 if gmp_hit is not None else 0,
+                            "anchor_qibs": anchors,
                         }
                     )
             except Exception:
@@ -166,7 +347,7 @@ def fetch_nse_mainboard_ipos(timeout: int = 15) -> list[dict[str, Any]]:
 
 
 def sync_ipos_to_db(db_path: Path = DEFAULT_IPO_DB) -> int:
-    """Sync live NSE Mainboard IPOs into SQLite and record daily Expected Gains snapshots."""
+    """Sync live NSE Mainboard IPOs into SQLite and record daily Expected Gains snapshots up to T-1."""
     conn = init_ipo_db(db_path)
     fetched = fetch_nse_mainboard_ipos()
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
@@ -176,6 +357,9 @@ def sync_ipos_to_db(db_path: Path = DEFAULT_IPO_DB) -> int:
         for it in fetched:
             existing = conn.execute("SELECT * FROM ipos WHERE ipo_key = ?", (it["ipo_key"],)).fetchone()
             if existing:
+                old_anc = json.loads(existing["anchor_qibs_json"] or "[]")
+                merged_anc = list(dict.fromkeys(old_anc + list(it.get("anchor_qibs") or [])))
+                has_new_eg = bool(it.get("expected_gains_fetched"))
                 conn.execute(
                     """
                     UPDATE ipos
@@ -189,7 +373,10 @@ def sync_ipos_to_db(db_path: Path = DEFAULT_IPO_DB) -> int:
                         nii_sub = CASE WHEN ? > 0 THEN ? ELSE nii_sub END,
                         retail_sub = CASE WHEN ? > 0 THEN ? ELSE retail_sub END,
                         total_sub = CASE WHEN ? > 0 THEN ? ELSE total_sub END,
-                        updated_at = ?
+                        expected_gain_rs = CASE WHEN ? = 1 THEN ? ELSE expected_gain_rs END,
+                        expected_gain_pct = CASE WHEN ? = 1 THEN ? ELSE expected_gain_pct END,
+                        expected_gains_fetched = CASE WHEN ? = 1 THEN 1 ELSE expected_gains_fetched END,
+                        anchor_qibs_json = ?, updated_at = ?
                     WHERE ipo_key = ?
                     """,
                     (
@@ -198,7 +385,10 @@ def sync_ipos_to_db(db_path: Path = DEFAULT_IPO_DB) -> int:
                         it["open_date"], it["close_date"], it["listing_date"],
                         it["qib_sub"], it["qib_sub"], it["nii_sub"], it["nii_sub"],
                         it["retail_sub"], it["retail_sub"], it["total_sub"], it["total_sub"],
-                        now_str, it["ipo_key"],
+                        1 if has_new_eg else 0, it["expected_gain_rs"],
+                        1 if has_new_eg else 0, it["expected_gain_pct"],
+                        1 if has_new_eg else 0,
+                        json.dumps(merged_anc), now_str, it["ipo_key"],
                     ),
                 )
             else:
@@ -206,20 +396,24 @@ def sync_ipos_to_db(db_path: Path = DEFAULT_IPO_DB) -> int:
                     """
                     INSERT INTO ipos (
                         ipo_key, name, symbol, segment, status, price_low, price_high,
-                        open_date, close_date, listing_date, qib_sub, nii_sub, retail_sub, total_sub, updated_at
-                    ) VALUES (?, ?, ?, 'MAINBOARD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        open_date, close_date, listing_date, qib_sub, nii_sub, retail_sub, total_sub,
+                        expected_gain_rs, expected_gain_pct, expected_gains_fetched, anchor_qibs_json, updated_at
+                    ) VALUES (?, ?, ?, 'MAINBOARD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         it["ipo_key"], it["name"], it["symbol"], it["status"],
                         it["price_low"], it["price_high"], it["open_date"], it["close_date"],
                         it["listing_date"], it["qib_sub"], it["nii_sub"], it["retail_sub"],
-                        it["total_sub"], now_str,
+                        it["total_sub"], it["expected_gain_rs"], it["expected_gain_pct"],
+                        int(it.get("expected_gains_fetched") or 0),
+                        json.dumps(list(it.get("anchor_qibs") or [])), now_str,
                     ),
                 )
-            # Record daily snapshot if we already have expected gains stored
-            row = conn.execute("SELECT expected_gain_rs, expected_gain_pct, qib_sub, listing_date FROM ipos WHERE ipo_key = ?", (it["ipo_key"],)).fetchone()
-            if row and (row["expected_gain_rs"] != 0 or row["expected_gain_pct"] != 0):
-                # Track up to T-1 (day before listing)
+            row = conn.execute(
+                "SELECT expected_gain_rs, expected_gain_pct, expected_gains_fetched, qib_sub, listing_date FROM ipos WHERE ipo_key = ?",
+                (it["ipo_key"],),
+            ).fetchone()
+            if row and int(row["expected_gains_fetched"] or 0) == 1:
                 if not row["listing_date"] or today_str < row["listing_date"]:
                     conn.execute(
                         """
@@ -237,17 +431,18 @@ def sync_ipos_to_db(db_path: Path = DEFAULT_IPO_DB) -> int:
 def evaluate_ipo_opinion(ipo: dict[str, Any]) -> tuple[str, str]:
     """
     Core Apply / Avoid opinion engine:
-      - Expected Gains < 10% -> HIGH RISK / AVOID (per user's risk rule)
+      - Expected Gains fetched & < 10% -> HIGH RISK / AVOID
       - Strong QIB (>= 25x) + Expected Gains >= 20% -> APPLY (even if trailing sales look laggy)
       - Moderate Expected Gains (10-20%) -> SELECTIVE / WATCH QIB ON DAY 3
     """
+    fetched_eg = bool(ipo.get("expected_gains_fetched")) or float(ipo.get("expected_gain_pct") or 0.0) != 0.0
     exp_pct = float(ipo.get("expected_gain_pct") or 0.0)
     qib = float(ipo.get("qib_sub") or 0.0)
     anchors = json.loads(ipo.get("anchor_qibs_json") or "[]")
     fund = json.loads(ipo.get("fundamentals_json") or "{}")
     rev_g = fund.get("rev_growth_pct")
 
-    if exp_pct > 0 and exp_pct < 10.0:
+    if fetched_eg and exp_pct < 10.0:
         return (
             "🔴 AVOID / HIGH RISK (<10% Expected Gains)",
             f"Expected listing gain is only {exp_pct:.1f}% (<10% safety floor). Risk/reward is poor for listing or swing.",
@@ -270,16 +465,30 @@ def evaluate_ipo_opinion(ipo: dict[str, Any]) -> tuple[str, str]:
             f"Decent {exp_pct:.1f}% expected gains with {qib:.1f}x QIB participation. Watch final-day QIB surge.",
         )
 
-    if exp_pct == 0.0 and qib == 0.0:
+    if not fetched_eg and qib == 0.0:
         return (
             "⏳ TRACKING (Awaiting QIB & Expected Gains Data)",
-            "Wait for Day-3 QIB subscription and Expected Gains confirmation before deciding.",
+            "Auto-feed hasn't published Expected Gains/QIB yet. Update anytime via <code>/ipo set NAME gain=25% qib=30x</code>.",
         )
 
     return (
         "🟠 NEUTRAL / WAIT FOR DAY-3 QIB",
-        f"Expected gains {exp_pct:.1f}% | QIB {qib:.1f}x. Need stronger institutional conviction before committing capital.",
+        f"Expected gains {f'{exp_pct:.1f}%' if fetched_eg else 'N/A'} | QIB {qib:.1f}x. Need stronger institutional conviction.",
     )
+
+
+def _find_ipo_row(conn: sqlite3.Connection, query: str) -> Optional[sqlite3.Row]:
+    q = (query or "").strip()
+    if not q:
+        return None
+    slug = _slug_key(q)
+    row = conn.execute("SELECT * FROM ipos WHERE ipo_key = ? OR UPPER(symbol) = UPPER(?)", (slug, q)).fetchone()
+    if row:
+        return row
+    return conn.execute(
+        "SELECT * FROM ipos WHERE LOWER(name) LIKE ? OR LOWER(ipo_key) LIKE ? ORDER BY updated_at DESC LIMIT 1",
+        (f"%{q.lower()}%", f"%{slug}%"),
+    ).fetchone()
 
 
 def update_ipo_metrics(
@@ -291,9 +500,10 @@ def update_ipo_metrics(
     price_high: Optional[float] = None,
     listing_date: Optional[str] = None,
     symbol: Optional[str] = None,
+    fundamentals: Optional[dict[str, Any]] = None,
     db_path: Path = DEFAULT_IPO_DB,
 ) -> dict[str, Any]:
-    """Upsert Expected Gains, QIBs, or Anchor backers and append to T-1 trend history."""
+    """Upsert Expected Gains, QIBs, Anchor backers, or fundamentals and append to T-1 trend history."""
     conn = init_ipo_db(db_path)
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -312,9 +522,10 @@ def update_ipo_metrics(
         p_hi = float(price_high) if price_high else float(ipo.get("price_high") or 0.0)
         g_rs = float(expected_gain_rs) if expected_gain_rs is not None else float(ipo.get("expected_gain_rs") or 0.0)
         g_pct = float(expected_gain_pct) if expected_gain_pct is not None else float(ipo.get("expected_gain_pct") or 0.0)
-        if g_rs > 0 and g_pct == 0 and p_hi > 0:
+        eg_fetched = 1 if (expected_gain_rs is not None or expected_gain_pct is not None) else int(ipo.get("expected_gains_fetched") or 0)
+        if g_rs != 0 and expected_gain_pct is None and p_hi > 0:
             g_pct = round((g_rs / p_hi) * 100.0, 2)
-        elif g_pct > 0 and g_rs == 0 and p_hi > 0:
+        elif g_pct != 0 and expected_gain_rs is None and p_hi > 0:
             g_rs = round((g_pct / 100.0) * p_hi, 2)
 
         qib_val = float(qib_sub) if qib_sub is not None else float(ipo.get("qib_sub") or 0.0)
@@ -324,19 +535,27 @@ def update_ipo_metrics(
                 if a.strip() and a.strip() not in anchors_cur:
                     anchors_cur.append(a.strip())
 
+        fund_cur = json.loads(ipo.get("fundamentals_json") or "{}")
+        if fundamentals:
+            fund_cur.update({k: v for k, v in fundamentals.items() if v is not None})
+
         conn.execute(
             """
             UPDATE ipos
-            SET price_high = ?, expected_gain_rs = ?, expected_gain_pct = ?, qib_sub = ?,
-                anchor_qibs_json = ?, listing_date = COALESCE(NULLIF(?, ''), listing_date),
+            SET price_high = ?, expected_gain_rs = ?, expected_gain_pct = ?, expected_gains_fetched = ?,
+                qib_sub = ?, anchor_qibs_json = ?, fundamentals_json = ?,
+                listing_date = COALESCE(NULLIF(?, ''), listing_date),
                 symbol = COALESCE(NULLIF(?, ''), symbol), updated_at = ?
             WHERE ipo_key = ?
             """,
-            (p_hi, g_rs, g_pct, qib_val, json.dumps(anchors_cur), listing_date or "", (symbol or "").upper(), now_str, key),
+            (
+                p_hi, g_rs, g_pct, eg_fetched, qib_val,
+                json.dumps(anchors_cur), json.dumps(fund_cur),
+                listing_date or "", (symbol or "").upper(), now_str, key,
+            ),
         )
-        # Save history point up to T-1
         ld = listing_date or ipo.get("listing_date") or ""
-        if not ld or today_str < ld:
+        if eg_fetched and (not ld or today_str < ld):
             conn.execute(
                 "INSERT OR REPLACE INTO expected_gains_history (ipo_key, record_date, gain_rs, gain_pct, qib_sub) VALUES (?, ?, ?, ?, ?)",
                 (key, today_str, g_rs, g_pct, qib_val),
@@ -347,18 +566,68 @@ def update_ipo_metrics(
         conn.close()
 
 
-def _find_ipo_row(conn: sqlite3.Connection, query: str) -> Optional[sqlite3.Row]:
-    q = (query or "").strip()
-    if not q:
-        return None
-    slug = _slug_key(q)
-    row = conn.execute("SELECT * FROM ipos WHERE ipo_key = ? OR UPPER(symbol) = UPPER(?)", (slug, q)).fetchone()
-    if row:
-        return row
-    return conn.execute(
-        "SELECT * FROM ipos WHERE LOWER(name) LIKE ? OR LOWER(ipo_key) LIKE ? ORDER BY updated_at DESC LIMIT 1",
-        (f"%{q.lower()}%", f"%{slug}%"),
-    ).fetchone()
+def parse_ipo_set_command(raw_args: str, db_path: Path = DEFAULT_IPO_DB) -> str:
+    """Parse '/ipo set NAME gain=25% qib=32x band=400 list=2026-12-28 anchors=SBI MF,HDFC MF sales=18% pat=24% pe=22'."""
+    kv_matches = list(re.finditer(r"(\w+)=([^\s]+(?:\s+(?!\w+=)[^\s]+)*)", raw_args))
+    if not kv_matches:
+        return (
+            "Usage: <code>/ipo set NAME gain=25% qib=32x band=400 list=2026-12-28 anchors=SBI MF,HDFC MF sales=18% pat=24% pe=22</code>"
+        )
+    name_part = raw_args[:kv_matches[0].start()].strip()
+    if not name_part:
+        return "Missing IPO name before key=value fields."
+
+    gain_pct = None
+    gain_rs = None
+    qib = None
+    band = None
+    ld = None
+    sym = None
+    anchors: list[str] = []
+    fund: dict[str, Any] = {}
+
+    for m in kv_matches:
+        k = m.group(1).lower()
+        v = m.group(2).strip()
+        if k in ("gain", "gmp", "eg"):
+            if "%" in v:
+                gain_pct = _parse_float(v)
+            else:
+                gain_rs = _parse_float(v)
+        elif k in ("gain_pct", "gmp_pct"):
+            gain_pct = _parse_float(v)
+        elif k in ("gain_rs", "gmp_rs"):
+            gain_rs = _parse_float(v)
+        elif k == "qib":
+            qib = _parse_float(v)
+        elif k in ("band", "price"):
+            band = _parse_float(v)
+        elif k in ("list", "listing"):
+            ld = _parse_nse_date_iso(v)
+        elif k in ("sym", "symbol"):
+            sym = v.upper()
+        elif k in ("anchors", "anchor", "qibs"):
+            anchors = [a.strip() for a in v.split(",") if a.strip()]
+        elif k in ("sales", "rev"):
+            fund["rev_growth_pct"] = _parse_float(v)
+        elif k in ("pat", "eps"):
+            fund["pat_growth_pct"] = _parse_float(v)
+        elif k == "pe":
+            fund["pe"] = _parse_float(v)
+
+    ipo = update_ipo_metrics(
+        query=name_part,
+        expected_gain_rs=gain_rs,
+        expected_gain_pct=gain_pct,
+        qib_sub=qib,
+        anchor_qibs=anchors or None,
+        price_high=band,
+        listing_date=ld,
+        symbol=sym,
+        fundamentals=fund or None,
+        db_path=db_path,
+    )
+    return format_ipo_card_html(ipo)
 
 
 def mark_ipo_allotment(
@@ -392,7 +661,7 @@ def mark_ipo_allotment(
         extra = f" ({qty} sh @ ₹{price:,.2f})" if qty and price else (f" (@ ₹{price:,.2f})" if price else "")
         return (
             f"🎉 <b>Allotment Saved: {html.escape(name)}</b>{extra}\n"
-            f"On listing day from <b>09:45 AM IST</b> onward, I'll track IEP + live price action, market mood, "
+            f"On listing day from <b>09:45 AM IST</b> onward, I'll track NSE pre-open IEP + live price action, market mood, "
             f"and send tailored <b>Book Gains / Short Swing / Long-Term Hold</b> calls."
         )
     finally:
@@ -453,6 +722,13 @@ def generate_expected_gains_chart(
 def format_ipo_card_html(ipo: dict[str, Any]) -> str:
     opinion_tag, opinion_why = evaluate_ipo_opinion(ipo)
     anchors = json.loads(ipo.get("anchor_qibs_json") or "[]")
+    fund = json.loads(ipo.get("fundamentals_json") or "{}")
+    fetched_eg = bool(ipo.get("expected_gains_fetched")) or float(ipo.get("expected_gain_pct") or 0.0) != 0.0
+    eg_line = (
+        f"<b>{float(ipo.get('expected_gain_pct') or 0):.1f}%</b> (₹{float(ipo.get('expected_gain_rs') or 0):+.0f})"
+        if fetched_eg
+        else "<i>N/A (unfetched — use /ipo set)</i>"
+    )
     allot_s = "🎉 <b>ALLOTTED</b>" if ipo.get("allotted") else "Not allotted (opt-in)"
     band_s = (
         f"₹{float(ipo['price_low']):,.0f}–₹{float(ipo['price_high']):,.0f}"
@@ -465,12 +741,21 @@ def format_ipo_card_html(ipo: dict[str, Any]) -> str:
         opinion_why,
         "",
         f"• <b>Price Band:</b> {band_s} | <b>Dates:</b> {ipo.get('open_date') or '?'} → {ipo.get('close_date') or '?'} | <b>Listing:</b> {ipo.get('listing_date') or 'TBA'}",
-        f"• <b>Expected Gains:</b> <b>{float(ipo.get('expected_gain_pct') or 0):.1f}%</b> (₹{float(ipo.get('expected_gain_rs') or 0):+.0f})",
+        f"• <b>Expected Gains:</b> {eg_line}",
         f"• <b>Subscription:</b> QIB <b>{float(ipo.get('qib_sub') or 0):.1f}x</b> | NII {float(ipo.get('nii_sub') or 0):.1f}x | Retail {float(ipo.get('retail_sub') or 0):.1f}x | Total {float(ipo.get('total_sub') or 0):.1f}x",
         f"• <b>Allotment Status:</b> {allot_s}",
     ]
+    f_bits = []
+    if fund.get("rev_growth_pct") is not None:
+        f_bits.append(f"Sales YoY {float(fund['rev_growth_pct']):+.1f}%")
+    if fund.get("pat_growth_pct") is not None:
+        f_bits.append(f"PAT YoY {float(fund['pat_growth_pct']):+.1f}%")
+    if fund.get("pe") is not None:
+        f_bits.append(f"PE {float(fund['pe']):.1f}x")
+    if f_bits:
+        lines.append("• <b>Fundamentals:</b> " + " | ".join(f_bits))
     if anchors:
-        lines.append(f"• <b>Anchor / QIB Backers:</b> {html.escape(', '.join(anchors[:8]))}")
+        lines.append(f"• <b>Anchor / QIB Backers:</b> {html.escape(', '.join(anchors[:10]))}")
     return "\n".join(lines)
 
 
@@ -486,10 +771,44 @@ def list_active_ipos_html(db_path: Path = DEFAULT_IPO_DB, sync_first: bool = Tru
     if not rows:
         return (
             "🏛️ <b>Mainboard IPO Desk:</b> No active Mainboard IPOs returned by NSE right now.\n"
-            "You can still log an allotment anytime (e.g. <i>\"I got allotment in XYZ IPO\"</i> or <code>/ipo allot XYZ 15</code>)."
+            "Log an allotment anytime via <code>/ipo allot XYZ 15</code> or seed metrics via <code>/ipo set XYZ gain=25% qib=30x</code>."
         )
-    cards = [format_ipo_card_html(r) for r in rows[:4]]
-    return "\n\n".join(cards)
+    return "\n\n".join(format_ipo_card_html(r) for r in rows[:4])
+
+
+def _fetch_nse_preopen_iep(symbol: str, timeout: int = 10) -> tuple[Optional[float], Optional[float]]:
+    """
+    Fetch true 09:45-09:59 AM IST discovered listing price (IEP) from NSE pre-open / equity quote APIs.
+    Returns (ltp_or_iep, open_px).
+    """
+    try:
+        sess = requests.Session()
+        sess.headers.update(NSE_HEADERS)
+        sess.get("https://www.nseindia.com/market-data/pre-open-market-cm-and-emerge-market", timeout=timeout)
+
+        # 1. Pre-open ALL feed (contains Special Pre-Open Session IEP for new listings)
+        r_po = sess.get("https://www.nseindia.com/api/market-data-pre-open", params={"key": "ALL"}, timeout=timeout)
+        if r_po.ok:
+            for item in (r_po.json() or {}).get("data") or []:
+                meta = item.get("metadata") or {}
+                if str(meta.get("symbol") or "").strip().upper() == symbol:
+                    iep = _parse_float(meta.get("iep") or meta.get("lastPrice"))
+                    if iep > 0:
+                        return iep, iep
+
+        # 2. Fallback: equity quote endpoint (includes preOpenMarket.IEP & priceInfo.lastPrice)
+        r_q = sess.get("https://www.nseindia.com/api/quote-equity", params={"symbol": symbol}, timeout=timeout)
+        if r_q.ok:
+            payload = r_q.json() or {}
+            pi = payload.get("priceInfo") or {}
+            po = payload.get("preOpenMarket") or {}
+            ltp = _parse_float(po.get("IEP") or pi.get("lastPrice") or pi.get("open"))
+            opn = _parse_float(pi.get("open") or po.get("IEP") or ltp)
+            if ltp > 0:
+                return ltp, (opn or ltp)
+    except Exception:
+        pass
+    return None, None
 
 
 def evaluate_listing_day_ipos(
@@ -500,7 +819,7 @@ def evaluate_listing_day_ipos(
 ) -> list[str]:
     """
     Listing-day live engine (09:45 AM IST onward):
-      - 09:45–09:59 AM: Pre-open IEP discovery verdict
+      - 09:45-09:59 AM: True NSE Pre-Open IEP discovery verdict
       - 10:00 AM+: Live Buy / Sell / Short-Swing / Long-Term guidance (tailored if allotted=1)
     """
     if now_dt.hour < 9 or (now_dt.hour == 9 and now_dt.minute < 45):
@@ -537,20 +856,30 @@ def evaluate_listing_day_ipos(
         if not sym or issue_px <= 0:
             continue
 
-        try:
-            df = yf.download(to_yf_ticker(sym), period="1d", interval="5m", progress=False, auto_adjust=False)
-            if df is None or df.empty:
+        ltp: Optional[float] = None
+        open_px: Optional[float] = None
+
+        # Prefer NSE Pre-Open IEP during 09:45-10:05 IST
+        if now_dt.hour == 9 or (now_dt.hour == 10 and now_dt.minute <= 5):
+            ltp, open_px = _fetch_nse_preopen_iep(sym)
+
+        if not ltp:
+            try:
+                df = yf.download(to_yf_ticker(sym), period="1d", interval="5m", progress=False, auto_adjust=False)
+                if df is not None and not df.empty:
+                    close_s = df["Close"].iloc[:, 0] if hasattr(df["Close"], "iloc") and getattr(df["Close"], "ndim", 1) > 1 else df["Close"]
+                    open_px = float(df["Open"].iloc[0].iloc[0] if hasattr(df["Open"].iloc[0], "iloc") else df["Open"].iloc[0])
+                    ltp = float(close_s.iloc[-1])
+            except Exception:
                 continue
-            close_s = df["Close"].iloc[:, 0] if hasattr(df["Close"], "iloc") and getattr(df["Close"], "ndim", 1) > 1 else df["Close"]
-            open_px = float(df["Open"].iloc[0].iloc[0] if hasattr(df["Open"].iloc[0], "iloc") else df["Open"].iloc[0])
-            ltp = float(close_s.iloc[-1])
-        except Exception:
+
+        if not ltp:
             continue
+        open_px = open_px or ltp
 
         gain_pct = ((ltp - issue_px) / issue_px) * 100.0
         vs_open_pct = ((ltp - open_px) / open_px) * 100.0 if open_px > 0 else 0.0
 
-        # 09:45–09:59 IEP Pre-Open Alert
         if now_dt.hour == 9 and not ipo_state.get(f"{sym}:IEP"):
             ipo_state[f"{sym}:IEP"] = True
             role_note = (
@@ -560,10 +889,9 @@ def evaluate_listing_day_ipos(
             )
             alerts_out.append(
                 f"🔔 <b>IPO LISTING PRE-OPEN (09:45+ IEP): {html.escape(sym)}</b>\n"
-                f"Issue Price: ₹{issue_px:,.2f} | Discovered Price: <b>₹{ltp:,.2f} ({gain_pct:+.1f}%)</b> | Mood: {mood_state}\n"
+                f"Issue Price: ₹{issue_px:,.2f} | Discovered IEP: <b>₹{ltp:,.2f} ({gain_pct:+.1f}%)</b> | Mood: {mood_state}\n"
                 f"{role_note}"
             )
-        # 10:00+ Live Action Call
         elif now_dt.hour >= 10 and not ipo_state.get(f"{sym}:LIVE_CALL"):
             ipo_state[f"{sym}:LIVE_CALL"] = True
             if allotted:
@@ -608,7 +936,6 @@ def send_ipo_brief_telegram(
             json={"chat_id": cid, "text": msg[:4000], "parse_mode": "HTML", "disable_web_page_preview": True},
             timeout=15,
         )
-        # Send Expected Gains chart for any active IPO that has history points
         conn = init_ipo_db(db_path)
         try:
             keys = [r["ipo_key"] for r in conn.execute("SELECT DISTINCT ipo_key FROM expected_gains_history").fetchall()]

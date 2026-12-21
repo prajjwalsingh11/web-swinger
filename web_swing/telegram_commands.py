@@ -620,10 +620,12 @@ def handle_telegram_command(
         from web_swing.portfolio_governor import build_weekly_postmortem_html
         return build_weekly_postmortem_html(ledger_db=ledger_db, risk_path=risk_path)
     if cmd == "/ipo":
-        from web_swing.ipo_desk import list_active_ipos_html, mark_ipo_allotment
+        from web_swing.ipo_desk import list_active_ipos_html, mark_ipo_allotment, parse_ipo_set_command
         if len(parts) == 1:
             return list_active_ipos_html(sync_first=True)
         sub = parts[1].lower()
+        if sub == "set" and len(parts) >= 3:
+            return parse_ipo_set_command(" ".join(parts[2:]))
         if sub in ("allot", "allotted", "allotment") and len(parts) >= 3:
             qty_val = int(parts[-1]) if (len(parts) >= 4 and parts[-1].isdigit()) else 0
             name_tokens = parts[2:-1] if qty_val > 0 else parts[2:]
