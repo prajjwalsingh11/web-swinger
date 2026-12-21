@@ -1,4 +1,4 @@
-"""Zero-dependency fuzzy NSE ticker resolver (Mainboard + SME + Aliases + BSE-only guard)."""
+"""Zero-dependency fuzzy NSE & BSE ticker resolver (NSE Mainboard/SME + BSE .BO + Aliases)."""
 from __future__ import annotations
 
 import csv
@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 import requests
+
+from web_swing.bse_client import search_bse_scrip
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CACHE_PATH = ROOT_DIR / "data/raw/nse_symbol_master.json"
@@ -177,11 +179,11 @@ def load_symbol_master(
 
 
 def _yahoo_fallback_search(raw_query: str, timeout: int = 8) -> list[dict[str, Any]]:
-    """Fallback to Yahoo Finance autocomplete for brand-new NSE IPOs or detecting BSE-only stocks."""
+    """Fallback to Yahoo Finance autocomplete for brand-new NSE IPOs & BSE-only stocks (.BO)."""
     try:
         resp = requests.get(
             "https://query2.finance.yahoo.com/v1/finance/search",
-            params={"q": raw_query, "quotesCount": 6, "newsCount": 0},
+            params={"q": raw_query, "quotesCount": 8, "newsCount": 0},
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=timeout,
         )
@@ -195,17 +197,17 @@ def _yahoo_fallback_search(raw_query: str, timeout: int = 8) -> list[dict[str, A
             exch = str(q.get("exchange") or "").upper()
             if not (yf_sym.endswith(".NS") or yf_sym.endswith(".BO") or exch in ("NSI", "BSE")):
                 continue
-            clean_sym = re.sub(r"\.(NS|BO)$", "", yf_sym)
-            if not clean_sym or clean_sym in seen:
-                continue
-            seen.add(clean_sym)
             is_nse = yf_sym.endswith(".NS") or exch == "NSI"
+            sym_val = re.sub(r"\.NS$", "", yf_sym) if is_nse else (yf_sym if yf_sym.endswith(".BO") else f"{yf_sym}.BO")
+            if not sym_val or sym_val in seen:
+                continue
+            seen.add(sym_val)
             out.append(
                 {
-                    "symbol": clean_sym,
-                    "name": str(q.get("longname") or q.get("shortname") or clean_sym),
+                    "symbol": sym_val,
+                    "name": str(q.get("longname") or q.get("shortname") or sym_val),
                     "exchange": "NSE" if is_nse else "BSE",
-                    "score": 86.0 if is_nse else 80.0,
+                    "score": 88.0 if is_nse else 84.0,
                 }
             )
         return out
@@ -292,15 +294,55 @@ def _score_candidate(
 def resolve_symbol(
     raw_query: str,
     preferred_symbols: Optional[set[str]] = None,
-    allow_yahoo_fallback: bool = True,
+    allow_remote_fallback: bool = True,
     cache_path: Path = DEFAULT_CACHE_PATH,
 ) -> dict[str, Any]:
-    """Resolve ticker, company name, nickname, or typo to an NSE symbol (blocking BSE-only microcaps)."""
+    """
+    Resolve ticker, company name, nickname, 6-digit BSE code, or typo to an NSE or BSE (.BO) symbol.
+    NSE stocks return clean symbol (e.g. 'SBIN'); BSE-only stocks return '<TICKER>.BO'.
+    """
     q_raw = (raw_query or "").strip()
     if not q_raw:
         return {"status": "not_found", "query": "", "candidates": []}
 
-    q_upper = re.sub(r"\.(NS|BO)$", "", q_raw.upper()).strip()
+    q_upper_full = q_raw.upper().strip()
+
+    # Explicit .BO request passes directly as BSE symbol
+    if q_upper_full.endswith(".BO") and " " not in q_upper_full:
+        return {
+            "status": "resolved",
+            "symbol": q_upper_full,
+            "name": q_upper_full[:-3],
+            "exchange": "BSE",
+            "exact": True,
+            "score": 100.0,
+        }
+
+    # Explicit 6-digit BSE scrip code (e.g. 500325 or 532921)
+    if re.fullmatch(r"\d{6}", q_upper_full):
+        bse_hits = (search_bse_scrip(q_upper_full) or _yahoo_fallback_search(q_upper_full)) if allow_remote_fallback else []
+        if bse_hits:
+            h = bse_hits[0]
+            return {
+                "status": "resolved",
+                "symbol": h["symbol"],
+                "name": h["name"],
+                "exchange": "BSE",
+                "bse_code": q_upper_full,
+                "exact": False,
+                "score": 96.0,
+            }
+        return {
+            "status": "resolved",
+            "symbol": f"{q_upper_full}.BO",
+            "name": f"BSE:{q_upper_full}",
+            "exchange": "BSE",
+            "bse_code": q_upper_full,
+            "exact": True,
+            "score": 92.0,
+        }
+
+    q_upper = re.sub(r"\.(NS|BO)$", "", q_upper_full).strip()
     q_clean = _clean_text(q_raw)
     q_compact = q_clean.replace(" ", "")
     q_tokens = _strip_noise_tokens(q_clean)
@@ -308,6 +350,7 @@ def resolve_symbol(
 
     master = load_symbol_master(cache_path=cache_path)
 
+    # 1. Exact NSE ticker match
     if q_upper in master:
         rec = master[q_upper]
         return {
@@ -319,6 +362,7 @@ def resolve_symbol(
             "score": 100.0,
         }
 
+    # 2. Curated Indian alias match
     alias_sym = COMMON_ALIASES.get(q_clean) or COMMON_ALIASES.get(q_raw.lower())
     if alias_sym and (not master or alias_sym in master):
         rec = master.get(alias_sym) or {"name": alias_sym, "exchange": "NSE"}
@@ -331,6 +375,7 @@ def resolve_symbol(
             "score": 99.0,
         }
 
+    # 3. Local fuzzy search across ~2,855 NSE Mainboard + SME symbols
     scored: list[dict[str, Any]] = []
     for sym, rec in master.items():
         sc = _score_candidate(q_upper, q_clean, q_compact, q_tokens, sym, rec.get("name") or sym)
@@ -348,30 +393,21 @@ def resolve_symbol(
 
     scored.sort(key=lambda x: (-x["score"], len(x["name"]), x["symbol"]))
 
-    bse_only_hits: list[dict[str, Any]] = []
-    if (not scored or scored[0]["score"] < 80.0) and allow_yahoo_fallback:
-        yf_hits = _yahoo_fallback_search(q_raw)
+    # 4. Yahoo + BSE fallback for BSE-only stocks or brand-new IPOs
+    if (not scored or scored[0]["score"] < 80.0) and allow_remote_fallback:
         existing_syms = {c["symbol"] for c in scored}
-        for hit in yf_hits:
-            if hit["exchange"] == "NSE":
+        for hit in _yahoo_fallback_search(q_raw):
+            if hit["symbol"] not in existing_syms:
+                scored.append(hit)
+                existing_syms.add(hit["symbol"])
+        if not scored or scored[0]["score"] < 82.0:
+            for hit in search_bse_scrip(q_raw):
                 if hit["symbol"] not in existing_syms:
                     scored.append(hit)
                     existing_syms.add(hit["symbol"])
-            else:
-                bse_only_hits.append(hit)
-        scored.sort(key=lambda x: (-x["score"], len(x["name"]), x["symbol"]))
+        scored.sort(key=lambda x: (-x["score"], 0 if x.get("exchange") == "NSE" else 1, len(x["name"]), x["symbol"]))
 
     if not scored:
-        if bse_only_hits:
-            top_bse = bse_only_hits[0]
-            return {
-                "status": "bse_only",
-                "query": q_raw,
-                "symbol": top_bse["symbol"],
-                "name": top_bse["name"],
-                "exchange": "BSE",
-                "candidates": bse_only_hits[:3],
-            }
         return {"status": "not_found", "query": q_raw, "candidates": []}
 
     top = scored[0]
@@ -383,7 +419,7 @@ def resolve_symbol(
             "status": "resolved",
             "symbol": top["symbol"],
             "name": top["name"],
-            "exchange": "NSE",
+            "exchange": top.get("exchange") or "NSE",
             "exact": False,
             "score": top["score"],
         }
@@ -396,24 +432,17 @@ def resolve_symbol(
 
 
 def format_resolution_prompt_html(res: dict[str, Any], cmd: str = "/sim") -> str:
-    status = str(res.get("status") or "not_found")
     q = html.escape(str(res.get("query") or ""))
-    if status == "bse_only":
-        sym = html.escape(str(res.get("symbol") or ""))
-        name = html.escape(str(res.get("name") or sym))
-        return (
-            f"⚠️ <b>{name}</b> (<code>{sym}</code>) is <b>BSE-only</b> (typically a microcap/illiquid scrip).\n"
-            f"WebSwinger only tracks NSE-listed equities to avoid liquidity and circuit traps."
-        )
     cands = res.get("candidates") or []
     if not cands:
         return (
-            f"❓ Couldn't find an NSE stock matching <code>{q}</code>.\n"
-            f"Try the exact NSE ticker (e.g. <code>{html.escape(cmd)} SBIN</code> or <code>{html.escape(cmd)} KRISHNADEF</code>)."
+            f"❓ Couldn't find an NSE/BSE stock matching <code>{q}</code>.\n"
+            f"Try the exact ticker or 6-digit BSE code (e.g. <code>{html.escape(cmd)} SBIN</code> or <code>{html.escape(cmd)} KRISHNADEF</code>)."
         )
-    lines = [f"🔎 <b>Multiple NSE matches for</b> <code>{q}</code> — tap or copy one:"]
+    lines = [f"🔎 <b>Multiple matches for</b> <code>{q}</code> — tap or copy one:"]
     for c in cands[:5]:
         sym = html.escape(c["symbol"])
         name = html.escape(c["name"])
-        lines.append(f"• <code>{html.escape(cmd)} {sym}</code> — {name}")
+        exch = html.escape(c.get("exchange") or "NSE")
+        lines.append(f"• <code>{html.escape(cmd)} {sym}</code> — {name} ({exch})")
     return "\n".join(lines)

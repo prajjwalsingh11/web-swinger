@@ -365,6 +365,37 @@ def evaluate_forensics(
     else:
         checks["10_operator"] = "NO_OHLCV"
 
+    # WAVE2_CYCLICAL_AND_PIT: Cyclical Margin-Peak Trap + Open-Market Promoter Insider Signal
+    try:
+        is_bfsi_local = bool((meta or {}).get("is_bfsi"))
+        opms = []
+        for qr in (q_rows or [])[:20]:
+            rev_q = _safe_num(qr.get("revenue"))
+            eb_q = _safe_num(qr.get("ebitda")) or _safe_num(qr.get("operating_profit"))
+            if rev_q and rev_q > 0 and eb_q is not None:
+                opms.append((eb_q / rev_q) * 100.0)
+        if not is_bfsi_local and len(opms) >= 6:
+            recent_opm = sum(opms[:4]) / min(4, len(opms))
+            sorted_hist = sorted(opms[2:])
+            med_opm = sorted_hist[len(sorted_hist) // 2]
+            if med_opm > 3.0 and recent_opm > (1.5 * med_opm):
+                soft_penalties.append(f"CYCLICAL_MARGIN_PEAK(OPM={recent_opm:.1f}% vs med {med_opm:.1f}%)")
+                score -= 1.0
+                checks["11_cyclical_peak"] = f"WARN:{recent_opm:.1f}%>{1.5*med_opm:.1f}%"
+            else:
+                checks["11_cyclical_peak"] = f"OK:{recent_opm:.1f}%/med{med_opm:.1f}%"
+        sym_for_pit = str((meta or {}).get("symbol") or "").strip().upper()
+        if sym_for_pit:
+            from web_swing.bse_client import fetch_nse_pit_insider_trades
+            pit_row = fetch_nse_pit_insider_trades(days=30).get(sym_for_pit)
+            if pit_row:
+                checks["12_pit_insider"] = f"NET={pit_row['net_cr']:+.2f}Cr"
+                if pit_row["net_cr"] <= -10.0:
+                    soft_penalties.append(f"PROMOTER_OPEN_MKT_SELL(Rs {pit_row['net_cr']:.1f}Cr)")
+                    score -= 1.0
+    except Exception:
+        pass
+
     final_score = max(0.0, round(score, 1)) if not kill_reasons else 0.0
     return {
         "killed": bool(kill_reasons),

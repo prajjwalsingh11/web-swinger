@@ -20,7 +20,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from web_swing.gate1_filter import normalize_symbol
+from web_swing.bse_client import to_yf_ticker
 from web_swing.ohlcv_cache import DEFAULT_CACHE_DB, NIFTY_TICKER, _extract_yf_ticker_ohlcv
+
+def _norm_sim_symbol(raw: Any) -> str:
+    s = str(raw or '').strip().upper()
+    if s.endswith('.BO'):
+        return f"{normalize_symbol(s[:-3])}.BO"
+    return normalize_symbol(s)
 
 ROUND_TRIP_FRICTION = 0.0070  # 0.30% statutory + 0.40% slippage stress
 MAX_RISK_CAP = 0.085  # 8.5% max Hard SL cap
@@ -61,7 +68,7 @@ def fetch_3y_ohlcv_cached(
     force_refresh: bool = False,
 ) -> dict[str, pd.DataFrame]:
     """Fetch and 1-day-cache 3Y daily OHLCV via yfinance for target symbols + ^NSEI."""
-    clean_syms = sorted({NIFTY_TICKER if s == NIFTY_TICKER else normalize_symbol(s) for s in symbols if str(s).strip()})
+    clean_syms = sorted({NIFTY_TICKER if s == NIFTY_TICKER else _norm_sim_symbol(s) for s in symbols if str(s).strip()})
     if NIFTY_TICKER not in clean_syms:
         clean_syms.append(NIFTY_TICKER)
 
@@ -82,7 +89,7 @@ def fetch_3y_ohlcv_cached(
         ]
 
         if to_fetch:
-            yf_map = {(NIFTY_TICKER if sym == NIFTY_TICKER else f"{sym}.NS"): sym for sym in to_fetch}
+            yf_map = {(NIFTY_TICKER if sym == NIFTY_TICKER else to_yf_ticker(sym)): sym for sym in to_fetch}
             yf_tickers = list(yf_map.keys())
             try:
                 raw = yf.download(
@@ -470,7 +477,7 @@ def simulate_stocks(
     force_refresh: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Run 3-year historical simulation for multiple NSE symbols in one batch fetch."""
-    clean_syms = [normalize_symbol(s) for s in symbols if str(s).strip()]
+    clean_syms = [_norm_sim_symbol(s) for s in symbols if str(s).strip()]
     if not clean_syms:
         return {}
     ohlcv_map = fetch_3y_ohlcv_cached(clean_syms, db_path=db_path, force_refresh=force_refresh)
@@ -487,7 +494,7 @@ def simulate_stock(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Run 3-year historical simulation + Snake Score for a single NSE symbol."""
-    clean_sym = normalize_symbol(symbol)
+    clean_sym = _norm_sim_symbol(symbol)
     res_map = simulate_stocks([clean_sym], db_path=db_path, force_refresh=force_refresh)
     return res_map[clean_sym]
 

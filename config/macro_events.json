@@ -1,0 +1,12 @@
+{
+  "notes": "Key Indian & global macro event risk dates (YYYY-MM-DD). NSE weekly/monthly Tuesday & BSE Thursday expiries are computed dynamically.",
+  "events": [
+    {"date": "2026-12-29", "title": "NSE Dec Monthly F&O Expiry", "severity": "MEDIUM", "action": "Watch 3:00-3:40 PM expiry/CAS volatility"},
+    {"date": "2027-01-27", "title": "US FOMC Rate Decision", "severity": "MEDIUM", "action": "Overnight global gap risk"},
+    {"date": "2027-02-01", "title": "India Union Budget 2027", "severity": "HIGH", "action": "NO NEW SWING ENTRIES — extreme intraday whipsaw"},
+    {"date": "2027-02-05", "title": "RBI MPC Policy Decision", "severity": "HIGH", "action": "Half size / wait for post-10:30 AM trend"},
+    {"date": "2027-03-17", "title": "US FOMC Rate Decision", "severity": "MEDIUM", "action": "Overnight global gap risk"},
+    {"date": "2027-04-09", "title": "RBI MPC Policy Decision", "severity": "HIGH", "action": "Half size / wait for post-10:30 AM trend"},
+    {"date": "2027-06-04", "title": "RBI MPC Policy Decision", "severity": "HIGH", "action": "Half size / wait for post-10:30 AM trend"}
+  ]
+}

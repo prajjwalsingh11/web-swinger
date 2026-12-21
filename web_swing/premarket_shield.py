@@ -179,6 +179,19 @@ def run_premarket_shield(
         except Exception as exc:
             print(f"[WARN] NSEClient init failed: {exc}")
 
+    # WAVE2_BSE_AND_MACRO_SHIELD: BSE filings fallback if NSE announcements returned empty
+    bse_fallback_count = 0
+    if not skip_nse and not ann_ok and watched_syms:
+        try:
+            from web_swing.bse_client import fetch_bse_announcements
+            bse_anns = fetch_bse_announcements(days=2)
+            bse_fallback_count = len(bse_anns)
+            for ba in bse_anns:
+                announcements.append({"symbol": ba.get("symbol", ""), "desc": ba.get("headline", ""), "attchmntText": ba.get("category", "")})
+            if bse_fallback_count > 0:
+                ann_ok = True
+        except Exception:
+            pass
     pipeline_degraded = (not skip_nse) and bool(watched_syms) and (not shield_ok and not ann_ok and meta_ok_count == 0)
 
     # Index recent announcements by watched symbol
@@ -324,11 +337,24 @@ def run_premarket_shield(
             f"for your <b>{len(open_positions)}</b> open position(s) before 9:15 AM."
         )
 
+    # WAVE2_SHIELD_MACRO_LINE
+    try:
+        from web_swing.breadth_and_macro import compute_3tier_breadth, format_3tier_breadth_line, format_macro_warning_line, get_macro_events_for_date
+        mac_l = format_macro_warning_line(get_macro_events_for_date(today))
+        if mac_l:
+            lines.append("")
+            lines.append(mac_l)
+        br_l = format_3tier_breadth_line(compute_3tier_breadth(include_remote_indices=False))
+        if br_l:
+            lines.append(f"🧭 {html.escape(br_l)}")
+    except Exception:
+        pass
+
     lines.extend(
         [
             "",
             (
-                f"📋 <b>Proof:</b> {today_str} | NSE Ann: {len(announcements)} "
+                f"📋 <b>Proof:</b> {today_str} | NSE/BSE Ann: {len(announcements)} "
                 f"| Shield API: {'OK' if shield_ok else 'OFF'} | Meta: {meta_ok_count}/{len(watched_syms)} "
                 f"| FIFO Locks: {len(fifo_locked)}"
             ),

@@ -53,6 +53,10 @@ def _format_help_reply() -> str:
             "<b>🕷️ WebSwinger Bot Commands</b>",
             "- <code>/status</code> — Live Market Mood, alerts &amp; open P&amp;L",
             "- <code>/check SYMBOL</code> — Live chase check (Buy Zone / Extended / Wait)",
+            "- <code>/review SYMBOL</code> — Fundamental + history/volume stock review",
+            "- <code>/desk</code> — View/manage personal SWING &amp; LONG_TERM holdings/watchlist",
+            "- <code>/postmortem</code> — Live signal win rate &amp; post-tax expectancy",
+            "💬 <i>Or just chat naturally (typos OK): e.g. \"I hold BEL at 290 for long term\"</i>",
             "- <code>/buy SYMBOL PRICE QTY</code> — Log OPEN trade with GTT SL/T1",
             "- <code>/add SYMBOL PRICE QTY</code> — Pyramid into OPEN trade &amp; trail SL",
             "- <code>/sell SYMBOL PRICE QTY|all</code> — Log partial/full exit to ledger",
@@ -569,6 +573,24 @@ def handle_telegram_command(
     if not parts:
         return _format_help_reply()
 
+    raw_stripped = (text or "").strip()
+    if not raw_stripped.startswith("/"):
+        # WAVE2_NATURAL_AND_DESK_CMDS
+        from web_swing.ev_agent import handle_natural_message
+        return handle_natural_message(
+            text=raw_stripped,
+            now_dt=now_dt,
+            alerts_path=alerts_path,
+            positions_path=positions_path,
+            risk_path=risk_path,
+            ledger_db=ledger_db,
+            command_dispatcher=handle_telegram_command,
+            state_data=state_data,
+            mood_data=mood_data,
+            quote_fetcher=quote_fetcher,
+            raw_dir=raw_dir,
+        )
+
     cmd = parts[0].split("@", 1)[0].lower()
     if cmd == "/help":
         return _format_help_reply()
@@ -593,6 +615,38 @@ def handle_telegram_command(
         return _handle_sl(parts, positions_path=positions_path)
     if cmd == "/paper":
         return _handle_paper(parts, risk_path=risk_path)
+    if cmd == "/postmortem":
+        from web_swing.portfolio_governor import build_weekly_postmortem_html
+        return build_weekly_postmortem_html(ledger_db=ledger_db, risk_path=risk_path)
+    if cmd == "/review":
+        if len(parts) < 2:
+            return "Usage: <code>/review SYMBOL</code> (e.g. <code>/review krishna defence</code> or <code>/review 500325</code>)"
+        from web_swing.personal_desk import review_stock_html
+        from web_swing.symbol_resolver import format_resolution_prompt_html, resolve_symbol
+        raw_q = " ".join(parts[1:]).strip()
+        res = resolve_symbol(raw_q)
+        if res.get("status") != "resolved":
+            return format_resolution_prompt_html(res, cmd="/review")
+        sym = res["symbol"]
+        banner = (
+            f"🔎 <i>Matched \"{html.escape(raw_q)}\" → <b>{html.escape(sym)}</b> ({html.escape(res.get('name') or sym)})</i>\n"
+            if not res.get("exact")
+            else ""
+        )
+        return banner + review_stock_html(sym)
+    if cmd == "/desk":
+        from web_swing.personal_desk import list_desk_summary_html, remove_desk_item, set_desk_horizon
+        from web_swing.symbol_resolver import resolve_symbol
+        if len(parts) == 1:
+            return list_desk_summary_html()
+        sub = parts[1].lower()
+        if sub == "remove" and len(parts) >= 3:
+            r = resolve_symbol(" ".join(parts[2:]))
+            return remove_desk_item(r["symbol"] if r.get("status") == "resolved" else parts[2].upper())
+        if sub == "horizon" and len(parts) >= 4:
+            r = resolve_symbol(parts[2])
+            return set_desk_horizon(r["symbol"] if r.get("status") == "resolved" else parts[2].upper(), parts[3])
+        return list_desk_summary_html()
     if cmd == "/check":
         return _handle_check(
             parts,
@@ -721,7 +775,7 @@ def poll_telegram_commands(
             continue
 
         text = str(msg.get("text") or "").strip()
-        if not text.startswith("/"):
+        if not text:  # WAVE2_ALLOW_FREETEXT
             continue
 
         reply_html = handle_telegram_command(
@@ -749,6 +803,9 @@ def poll_telegram_commands(
 TELEGRAM_MENU_COMMANDS = [
     {"command": "status", "description": "Live Market Mood, active alerts & open positions"},
     {"command": "check", "description": "Live chase check (Buy Zone / Extended / Wait)"},
+    {"command": "review", "description": "Fundamental + history/volume stock review"},
+    {"command": "desk", "description": "Personal SWING & LONG_TERM holdings/watchlist"},
+    {"command": "postmortem", "description": "Weekly signal win-rate & post-tax expectancy"},
     {"command": "buy", "description": "Log new fill: /buy SYMBOL PRICE QTY"},
     {"command": "add", "description": "Pyramid/accumulate: /add SYMBOL PRICE QTY"},
     {"command": "sell", "description": "Partial or full exit: /sell SYMBOL PRICE QTY|all"},

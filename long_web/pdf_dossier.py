@@ -112,7 +112,8 @@ def _extract_prioritized_pdf_text(pdf_bytes: bytes, max_chars: int = 30000) -> t
         scored_pages.append((hits, idx, f"[Page {idx + 1}]\n{txt}"))
 
     if not scored_pages:
-        return "", num_pages
+        # WAVE2_SCANNED_PDF_GUARD: explicit marker when PDF is image-only/scanned
+        return ("__SCANNED_PDF_MANUAL_CHECK__" if num_pages > 0 else ""), num_pages
 
     scored_pages.sort(key=lambda x: (-x[0], x[1]))
     chosen: list[tuple[int, str]] = []
@@ -129,7 +130,26 @@ def _extract_prioritized_pdf_text(pdf_bytes: bytes, max_chars: int = 30000) -> t
 
     # Restore document reading order
     chosen.sort(key=lambda x: x[0])
-    return "\n\n".join(b for _, b in chosen), num_pages
+    joined = "\n\n".join(b for _, b in chosen)
+    if len(joined.strip()) < 300 and num_pages > 0:
+        return "__SCANNED_PDF_MANUAL_CHECK__", num_pages
+    return joined, num_pages
+
+
+def record_and_compare_say_do_guidance(conn: Any, symbol: str, doc_date: str, summary_text: str) -> Optional[str]:
+    """WAVE2_SAY_DO_MEMORY: Store quarterly guidance snippets and return prior promise for Say-Do comparison."""
+    try:
+        from long_web import db as _mb_db
+        key = f"say_do_history:{symbol.upper()}"
+        hist = _mb_db.get_kv(conn, key) or {"entries": []}
+        entries = list(hist.get("entries") or [])
+        prior = next((e for e in reversed(entries) if e.get("date") != doc_date), None)
+        if summary_text and not any(e.get("date") == doc_date for e in entries):
+            entries.append({"date": doc_date, "guidance": summary_text[:500]})
+            _mb_db.set_kv(conn, key, {"entries": entries[-6:]})
+        return f"Prior ({prior['date']}): {prior['guidance']}" if prior else None
+    except Exception:
+        return None
 
 
 def _download_pdf(url: str, dest: Path) -> Optional[bytes]:

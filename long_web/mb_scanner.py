@@ -184,14 +184,47 @@ def run_scanner(args: argparse.Namespace) -> list[dict[str, Any]]:
     if args.symbols:
         target_syms = [s.strip().upper() for s in args.symbols if s.strip()]
     else:
-        # Rotating batch: prioritize symbols never refreshed or oldest updated
+        # WAVE2_PRIORITY_QUEUE: Jump-the-queue for 48h NSE filers & Personal Desk LONG_TERM holdings
         batch_size = int(args.batch_size or cfg["universe"].get("default_batch_size", 40))
+        uni_syms = {u["symbol"] for u in universe}
+        priority_syms: list[str] = []
+        try:
+            from web_swing.personal_desk import load_personal_desk
+            for s, it in (load_personal_desk().get("items") or {}).items():
+                if it.get("horizon") == "LONG_TERM" and s in uni_syms and s not in priority_syms:
+                    priority_syms.append(s)
+        except Exception:
+            pass
+        if not args.skip_live_nse:
+            try:
+                from datetime import timedelta as _td
+                with dc.create_nse_session(cfg) as _nse_pq:
+                    recent_anns = _nse_pq.announcements(
+                        index="equities",
+                        from_date=date.today() - _td(days=2),
+                        to_date=date.today(),
+                    ) or []
+                for ann in recent_anns:
+                    asym = str(ann.get("symbol") or "").strip().upper()
+                    blob = f"{ann.get('desc') or ''} {ann.get('attchmntText') or ''}".lower()
+                    if asym in uni_syms and asym not in priority_syms and any(
+                        kw in blob for kw in ("result", "presentation", "transcript", "order", "capex", "resign", "rating", "acqui")
+                    ):
+                        priority_syms.append(asym)
+                        if len(priority_syms) >= max(10, batch_size // 2):
+                            break
+            except Exception as exc:
+                print(f"[MB-1] Priority-queue announcement scan skipped: {exc}")
+
         ref_rows = {
             r["symbol"]: (r["last_yf_refresh"] or "")
             for r in conn.execute("SELECT symbol, last_yf_refresh FROM symbol_aux").fetchall()
         }
         ranked = sorted(universe, key=lambda u: ref_rows.get(u["symbol"], ""))
-        target_syms = [u["symbol"] for u in ranked[:batch_size]]
+        backfill = [u["symbol"] for u in ranked if u["symbol"] not in priority_syms]
+        target_syms = (priority_syms + backfill)[:batch_size]
+        if priority_syms:
+            print(f"[MB-1] Event-Driven Priority Queue: {len(priority_syms)} symbol(s) jumped queue -> {priority_syms[:8]}")
 
     surv_live: dict[str, str] = {}
     collect_errors: dict[str, list[str]] = {}

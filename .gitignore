@@ -45,3 +45,4 @@ config/command for gemini.txt
 data/_phone_test.json
 data/long_holdings.csv
 data/backups/
+data/personal_desk.json

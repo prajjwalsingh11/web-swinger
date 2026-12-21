@@ -168,7 +168,8 @@ def _extract_nse_quote(symbol: str, payload: Any) -> Optional[dict[str, Any]]:
 
 def _fetch_yf_intraday_quote(symbol: str) -> Optional[dict[str, Any]]:
     """Fallback intraday 5m/1m quote via yfinance."""
-    yf_sym = f"{symbol}.NS"
+    from web_swing.bse_client import is_bse_symbol, to_yf_ticker
+    yf_sym = to_yf_ticker(symbol)
     for interval in ("5m", "1m"):
         try:
             df = yf.download(
@@ -235,7 +236,7 @@ def _fetch_yf_intraday_quote(symbol: str) -> Optional[dict[str, Any]]:
 def _fetch_yf_avg_vol_20d(symbol: str) -> Optional[int]:
     try:
         df = yf.download(
-            f"{symbol}.NS",
+            to_yf_ticker(symbol),
             period="2mo",
             interval="1d",
             auto_adjust=False,
@@ -476,6 +477,15 @@ def evaluate_buy_alerts(
         if sym in fifo_locked_syms:
             print(f"      -> [FIFO LOCK] {sym}: Held in data/long_holdings.csv — skipping swing alert.")
             continue
+        # WAVE2_UNIFIED_SECTOR_CAP
+        try:
+            from web_swing.portfolio_governor import check_unified_sector_cap
+            sec_ok, sec_reason = check_unified_sector_cap(sym, str(alert.get("sector") or ""), open_positions, risk_cfg)
+            if not sec_ok:
+                print(f"      -> [SECTOR CAP] {sym}: {sec_reason}")
+                continue
+        except Exception:
+            pass
         sym_state = alerts_state.setdefault(
             sym,
             {
@@ -853,17 +863,39 @@ def run_cycle(
                     f"• <b>[OPEN] {html.escape(p['symbol'])}</b>: "
                     f"Safety SL ₹{float(p.get('hard_sl') or 0):.2f} | Profit Target ₹{float(p.get('target_1') or 0):.2f}"
                 )
+        # WAVE2_HEARTBEAT_BREADTH_MACRO
+        try:
+            from web_swing.breadth_and_macro import compute_3tier_breadth, format_3tier_breadth_line, format_macro_warning_line, get_macro_events_for_date
+            from web_swing.portfolio_governor import get_equity_curve_throttle
+            mac_line = format_macro_warning_line(get_macro_events_for_date(now_dt.date()))
+            if mac_line:
+                hb_lines.append("")
+                hb_lines.append(mac_line)
+            thr = get_equity_curve_throttle(risk_cfg=risk_cfg)
+            if thr.get("throttled"):
+                hb_lines.append(f"⚙️ <b>Exposure Governor:</b> {html.escape(thr['reason'])}")
+            b_line = format_3tier_breadth_line(compute_3tier_breadth(include_remote_indices=False))
+            b_suffix = f" | {html.escape(b_line)}" if b_line else ""
+        except Exception:
+            b_suffix = ""
         hb_lines.extend(
             [
                 "",
-                f"📋 <b>Proof:</b> {html.escape(today_str)} | Regime: {html.escape(regime)} | {html.escape(format_mood_compact(mood_data))} | Open Heat: ₹{open_heat_rs:,.0f} ({open_heat_pct:.1f}% of ₹{capital:,.0f}) | Node IP: {html.escape(_get_local_ip())}",
+                f"📋 <b>Proof:</b> {html.escape(today_str)} | Regime: {html.escape(regime)} | {html.escape(format_mood_compact(mood_data))}{b_suffix} | Open Heat: ₹{open_heat_rs:,.0f} ({open_heat_pct:.1f}% of ₹{capital:,.0f}) | Node IP: {html.escape(_get_local_ip())}",
             ]
         )
         _emit_alert("\n".join(hb_lines), secrets, dry_run=dry_run, no_telegram=no_telegram)
 
+    # WAVE2_DESK_SYMS
+    try:
+        from web_swing.personal_desk import load_personal_desk
+        desk_syms = set((load_personal_desk().get("items") or {}).keys())
+    except Exception:
+        desk_syms = set()
     watched_syms = sorted(
         {str(a.get("symbol") or "").strip().upper() for a in alerts if a.get("symbol")}
         | {p["symbol"] for p in open_positions}
+        | desk_syms
     )
 
     if not watched_syms:
@@ -895,6 +927,22 @@ def run_cycle(
 
     day_state["consecutive_failures"] = 0
     print(f"[{now_dt:%Y-%m-%d %H:%M IST}] Mood: {format_mood_compact(mood_data)} | Quotes: {len(quotes)}/{len(watched_syms)}")
+
+    # WAVE2_DESK_AND_TIMESTOP
+    try:
+        from web_swing.personal_desk import evaluate_personal_desk_alerts
+        for d_msg in evaluate_personal_desk_alerts(quotes=quotes, now_dt=now_dt, day_state=day_state):
+            _emit_alert(d_msg, secrets, dry_run=dry_run, no_telegram=no_telegram)
+    except Exception as exc:
+        print(f"      -> [WARN] Personal Desk alert check failed: {exc}")
+    if not day_state.get("TIME_STOP_CHECKED") and now_dt.hour >= 14:
+        day_state["TIME_STOP_CHECKED"] = True
+        try:
+            from web_swing.portfolio_governor import evaluate_time_stops
+            for ts_msg in evaluate_time_stops(open_positions=open_positions, quotes=quotes, now_dt=now_dt):
+                _emit_alert(ts_msg, secrets, dry_run=dry_run, no_telegram=no_telegram)
+        except Exception as exc:
+            print(f"      -> [WARN] Time-stop check failed: {exc}")
 
     evaluate_buy_alerts(
         alerts=alerts,
