@@ -9,7 +9,7 @@ if [ "$JOB" = "tg_watchdog" ]; then
   if pgrep -f "web_swing/tg_daemon.py" >/dev/null 2>&1; then
     exit 0
   fi
-  nohup proot-distro login ubuntu --bind "$HOME/web-swinger:/opt/web-swinger" -- bash -lc "cd /opt/web-swinger && TZ=Asia/Kolkata .venv_linux/bin/python -u web_swing/tg_daemon.py" >> "$HOME/web-swinger/logs/tg_daemon_${TODAY}.log" 2>&1 </dev/null &
+  nohup proot-distro login ubuntu --bind "$HOME/web-swinger:/opt/web-swinger" -- bash -lc "cd /opt/web-swinger && PYTHONPATH=/opt/web-swinger TZ=Asia/Kolkata .venv_linux/bin/python -u web_swing/tg_daemon.py" >> "$HOME/web-swinger/logs/tg_daemon_${TODAY}.log" 2>&1 </dev/null &
   exit 0
 fi
 
@@ -27,7 +27,7 @@ case "$JOB" in
   *) echo "Usage: $0 {premarket|watcher|cas_check|ipo_brief|digest|mb_night|mb_sun|postmortem|desk_review|maint|tg_watchdog}" >&2; exit 1 ;;
 esac
 
-proot-distro login ubuntu --bind "$HOME/web-swinger:/opt/web-swinger" -- bash -lc "cd /opt/web-swinger && TZ=Asia/Kolkata $CMD" >> "$LOG" 2>&1
+proot-distro login ubuntu --bind "$HOME/web-swinger:/opt/web-swinger" -- bash -lc "cd /opt/web-swinger && PYTHONPATH=/opt/web-swinger TZ=Asia/Kolkata $CMD" >> "$LOG" 2>&1
 RC=$?
 
 if [ "$RC" -ne 0 ]; then
