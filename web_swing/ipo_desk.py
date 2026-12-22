@@ -85,6 +85,18 @@ def init_ipo_db(db_path: Path = DEFAULT_IPO_DB) -> sqlite3.Connection:
     return conn
 
 
+EXCLUDED_IPO_TERMS_RE = re.compile(r"\b(INVIT|REIT|NCD|BOND|BONDS|SME|DEBT)\b", re.IGNORECASE)
+
+
+def is_excluded_ipo_issue(series_or_type: str, name: str) -> bool:
+    """Return True if an issue is an InvIT, REIT, NCD, Bond, Debt, or SME issue (by series/type OR name)."""
+    series_u = str(series_or_type or "").upper()
+    name_u = str(name or "").upper()
+    if any(k in series_u for k in ("SME", "DEBT", "NCD", "BOND", "INVIT", "REIT")):
+        return True
+    return bool(EXCLUDED_IPO_TERMS_RE.search(f"{series_u} {name_u}"))
+
+
 def _slug_key(name: str) -> str:
     s = re.sub(r"[^a-z0-9]+", "_", (name or "").lower()).strip("_")
     return s[:48] or "unknown_ipo"
@@ -203,9 +215,9 @@ def _scrape_public_expected_gains(sources_path: Path = DEFAULT_IPO_SOURCES) -> d
                 if len(cells) < 3:
                     continue
                 name_cell = cells[0]
-                if not name_cell or "IPO" in name_cell.upper() and len(name_cell) <= 10:
+                if not name_cell or ("IPO" in name_cell.upper() and len(name_cell) <= 10):
                     continue
-                if "SME" in name_cell.upper():
+                if is_excluded_ipo_issue("", name_cell):
                     continue
                 row_txt = " | ".join(cells[1:5])
                 m_pct = re.search(r"(-?\d+(?:\.\d+)?)\s*%", row_txt)
@@ -236,7 +248,8 @@ def _fetch_bse_ipo_fallback() -> dict[str, dict[str, float]]:
             return out
         for row in rows:
             name = str(row.get("ScripName") or row.get("CompanyName") or "").strip()
-            if not name or "SME" in name.upper():
+            series = str(row.get("Series") or row.get("IssueType") or "").strip()
+            if not name or is_excluded_ipo_issue(series, name):
                 continue
             out[_slug_key(name)] = {
                 "total_sub": _parse_float(row.get("Subscription") or row.get("TotalSub")),
@@ -273,11 +286,9 @@ def fetch_nse_mainboard_ipos(timeout: int = 15) -> list[dict[str, Any]]:
                 rows = payload if isinstance(payload, list) else (payload.get("data") or [])
                 for row in rows:
                     series = str(row.get("series") or row.get("issueType") or "").upper()
-                    if any(k in series for k in ("SME", "DEBT", "NCD", "BOND", "INVIT", "REIT")):
-                        continue
                     name = str(row.get("companyName") or row.get("name") or row.get("symbol") or "").strip()
                     sym = str(row.get("symbol") or "").strip().upper()
-                    if not name:
+                    if not name or is_excluded_ipo_issue(series, name):
                         continue
                     key = _slug_key(sym or name)
                     if key in seen:
@@ -463,6 +474,14 @@ def evaluate_ipo_opinion(ipo: dict[str, Any]) -> tuple[str, str]:
         return (
             "🟡 APPLY FOR LISTING GAINS (Selective)",
             f"Decent {exp_pct:.1f}% expected gains with {qib:.1f}x QIB participation. Watch final-day QIB surge.",
+        )
+
+    if not fetched_eg and qib >= 50.0:
+        hint = html.escape(str(ipo.get("symbol") or ipo.get("name") or "NAME").strip())
+        return (
+            "🟡 STRONG QIB DEMAND (Expected Gains N/A)",
+            f"Heavy institutional appetite ({qib:.1f}x QIB), but Expected Gains feed is N/A. "
+            f"Check live expected gains and set via <code>/ipo set {hint} gain=XX%</code>.",
         )
 
     if not fetched_eg and qib == 0.0:

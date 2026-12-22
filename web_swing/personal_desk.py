@@ -110,15 +110,105 @@ def compute_history_backed_levels(
     and 3-year breakout DNA (never blind fixed percentages).
     """
     df = _download_daily_ohlcv(symbol, period="2y")
-    if df.empty or len(df) < 35:
-        return {"ok": False, "error": f"Not enough historical price data for {symbol}"}
+    if df.empty:
+        return {"ok": False, "error": f"No historical price data available for {symbol}"}
 
     close = df["Close"].astype(float)
     high = df["High"].astype(float)
     low = df["Low"].astype(float)
+    opn = df["Open"].astype(float) if "Open" in df.columns else close
     vol = df["Volume"].astype(float) if "Volume" in df.columns else pd.Series([0.0] * len(df), index=df.index)
 
     ltp = float(close.iloc[-1])
+
+    # Post-IPO Short-History Branch (1..34 trading sessions)
+    if len(df) < 35:
+        bars_count = len(df)
+        listing_date = str(df.index[0])[:10]
+        listing_open = float(opn.iloc[0])
+        day1_high = float(high.iloc[0])
+        day1_low = float(low.iloc[0])
+        high_since = float(high.max())
+        low_since = float(low.min())
+        pct_vs_listing_open = ((ltp - listing_open) / listing_open * 100.0) if listing_open > 0 else None
+        pnl_pct = ((ltp - avg_price) / avg_price * 100.0) if (avg_price and avg_price > 0) else None
+
+        atr14 = None
+        atr_pct = None
+        if bars_count >= 14:
+            tr = pd.concat([(high - low), (high - close.shift(1)).abs(), (low - close.shift(1)).abs()], axis=1).max(axis=1)
+            atr14 = round(float(tr.tail(14).mean()), 2)
+            atr_pct = round((atr14 / ltp * 100.0), 2) if ltp > 0 else None
+
+        ema10 = round(float(close.ewm(span=10, adjust=False).mean().iloc[-1]), 2) if bars_count >= 10 else None
+        ema20 = round(float(close.ewm(span=20, adjust=False).mean().iloc[-1]), 2) if bars_count >= 20 else None
+
+        vol_day1 = float(vol.iloc[0]) if bars_count else 0.0
+        vol_last = float(vol.iloc[-1]) if bars_count else 0.0
+        avg_vol = float(vol.mean()) if bars_count else 0.0
+        rvol = (vol_last / avg_vol) if avg_vol > 0 else 1.0
+        adv_cr = (avg_vol * ltp) / 1e7
+
+        if bars_count == 1:
+            vol_trend = "Day-1 listing volume"
+        elif avg_vol > 0 and vol_last >= avg_vol * 1.25:
+            vol_trend = f"Expanding ({rvol:.2f}x avg)"
+        elif avg_vol > 0 and vol_last <= avg_vol * 0.75:
+            vol_trend = f"Cooling ({rvol:.2f}x avg)"
+        else:
+            vol_trend = f"Steady ({rvol:.2f}x avg)"
+
+        h = (horizon or "SWING").upper()
+        ref_trig = round(high_since * 1.001, 2)
+        ref_sl = round(low_since * 0.992, 2)
+        levels = {
+            "mode": h,
+            "entry_trigger": ref_trig,
+            "max_chase_price": round(ref_trig * 1.025, 2),
+            "hard_sl": ref_sl,
+            "trail_sl_eod": round(day1_low, 2),
+            "structural_sl": ref_sl,
+            "entry_or_add_zone": f"₹{day1_low:,.2f} – ₹{day1_high:,.2f} (Day-1 range)",
+            "target_1": round(ref_trig + 2.0 * max(ref_trig - ref_sl, ref_trig * 0.03), 2),
+            "min_rvol_confirm": 1.25,
+        }
+        return {
+            "ok": True,
+            "is_post_ipo": True,
+            "symbol": symbol,
+            "bars_count": bars_count,
+            "listing_date": listing_date,
+            "listing_open": round(listing_open, 2),
+            "day1_high": round(day1_high, 2),
+            "day1_low": round(day1_low, 2),
+            "high_since_listing": round(high_since, 2),
+            "low_since_listing": round(low_since, 2),
+            "ltp": round(ltp, 2),
+            "pct_vs_listing_open": round(pct_vs_listing_open, 2) if pct_vs_listing_open is not None else None,
+            "ema10": ema10,
+            "ema20": ema20,
+            "ema50": None,
+            "sma200": None,
+            "atr14": atr14,
+            "atr_pct": atr_pct,
+            "avg_vol_20d": int(avg_vol),
+            "vol_day1": int(vol_day1),
+            "vol_last": int(vol_last),
+            "vol_trend": vol_trend,
+            "rvol": round(rvol, 2),
+            "adv_cr": round(adv_cr, 2),
+            "pivot_60d": round(high_since, 2),
+            "hi_52w": round(high_since, 2),
+            "lo_52w": round(low_since, 2),
+            "stage_2": False,
+            "dna_tag": "POST-IPO (<35D)",
+            "win_rate_pct": None,
+            "snake_rate_pct": None,
+            "mae_atr": 1.2,
+            "pnl_pct": round(pnl_pct, 2) if pnl_pct is not None else None,
+            "levels": levels,
+        }
+
     ema10 = float(close.ewm(span=10, adjust=False).mean().iloc[-1])
     ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
     ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
@@ -408,17 +498,92 @@ def list_desk_summary_html(desk_path: Path = DEFAULT_DESK_PATH) -> str:
     return "\n".join(lines)
 
 
-def review_stock_html(symbol: str, desk_path: Path = DEFAULT_DESK_PATH) -> str:
-    """Comprehensive fundamental + technical + history/volume review tailored to SWING or LONG_TERM."""
+def review_stock_html(
+    symbol: str,
+    desk_path: Path = DEFAULT_DESK_PATH,
+    positions_path: Path = ROOT_DIR / "data/positions.csv",
+) -> str:
+    """Comprehensive fundamental + technical + history/volume review tailored to SWING, LONG_TERM, or POST-IPO."""
     data = load_personal_desk(desk_path)
     sym = symbol.strip().upper()
     item = (data.get("items") or {}).get(sym)
-    horizon = (item.get("horizon") if item and item.get("horizon") != "PENDING_HORIZON" else "LONG_TERM")
-    avg_price = float(item["avg_price"]) if (item and item.get("avg_price")) else None
+
+    # Also inspect active swing positions in positions.csv so held entry/SL/target always show up
+    swing_pos: Optional[dict[str, Any]] = None
+    try:
+        from web_swing.position_manager import load_open_positions_rows
+        for p in load_open_positions_rows(positions_path):
+            if str(p.get("symbol") or "").strip().upper() == sym:
+                swing_pos = p
+                break
+    except Exception:
+        swing_pos = None
+
+    if swing_pos is not None:
+        horizon = "SWING"
+        avg_price = float(swing_pos["entry_price"]) if swing_pos.get("entry_price") else (
+            float(item["avg_price"]) if (item and item.get("avg_price")) else None
+        )
+    else:
+        horizon = (item.get("horizon") if item and item.get("horizon") != "PENDING_HORIZON" else "LONG_TERM")
+        avg_price = float(item["avg_price"]) if (item and item.get("avg_price")) else None
 
     m = compute_history_backed_levels(sym, horizon=horizon, avg_price=avg_price)
     if not m.get("ok"):
         return f"⚠️ Could not review <b>{html.escape(sym)}</b>: {html.escape(str(m.get('error')))}"
+
+    # Post-IPO Short-History Review (1..34 trading sessions)
+    if m.get("is_post_ipo"):
+        tag_hdr = (
+            f"[OPEN SWING • POST-IPO]"
+            if swing_pos is not None
+            else (f"[{item['relation']} • {horizon} • POST-IPO]" if item else "[POST-IPO SHORT-HISTORY]")
+        )
+        vs_open_s = f"{m['pct_vs_listing_open']:+.1f}%" if m.get("pct_vs_listing_open") is not None else "N/A"
+        lines = [
+            f"🆕 <b>POST-IPO REVIEW: {html.escape(sym)}</b> <i>{tag_hdr}</i>",
+            f"Early price-discovery phase ({m['bars_count']} trading session(s) since {html.escape(str(m.get('listing_date') or 'listing'))}).",
+            "",
+            "<b>📍 Listing-Day &amp; Price Action</b>",
+            f"• Listing Open: <b>₹{m['listing_open']:,.2f}</b> | Day-1 High: ₹{m['day1_high']:,.2f} | Day-1 Low: ₹{m['day1_low']:,.2f}",
+            f"• Latest Close: <b>₹{m['ltp']:,.2f}</b> ({vs_open_s} vs listing open)",
+            f"• Range Since Listing: ₹{m['low_since_listing']:,.2f} – ₹{m['high_since_listing']:,.2f}",
+        ]
+        if avg_price:
+            pnl_s = f"{m['pnl_pct']:+.1f}%" if m.get("pnl_pct") is not None else "N/A"
+            qty_val = (swing_pos.get("qty") if swing_pos else (item.get("qty") if item else None))
+            qty_s = f" × {qty_val} sh" if qty_val else ""
+            lines.append(f"• <b>Your Entry:</b> ₹{avg_price:,.2f}{qty_s} → <b>{pnl_s}</b>")
+
+        cur_sl = (swing_pos.get("hard_sl") if swing_pos else None) or ((item or {}).get("levels") or {}).get("hard_sl")
+        cur_t1 = (swing_pos.get("target_1") if swing_pos else None) or ((item or {}).get("levels") or {}).get("target_1")
+        dist_bits: list[str] = []
+        if cur_sl and m["ltp"] > 0:
+            sl_pct = ((m["ltp"] - float(cur_sl)) / m["ltp"]) * 100.0
+            dist_bits.append(f"SL ₹{float(cur_sl):,.2f} ({sl_pct:+.1f}% buffer)")
+        if cur_t1 and m["ltp"] > 0:
+            t1_pct = ((float(cur_t1) - m["ltp"]) / m["ltp"]) * 100.0
+            dist_bits.append(f"T1 ₹{float(cur_t1):,.2f} ({t1_pct:+.1f}% away)")
+        if dist_bits:
+            lines.append("• <b>Active Levels:</b> " + " | ".join(dist_bits))
+        else:
+            lines.append(
+                f"• <b>Day-1 Reference Levels:</b> Support ₹{m['day1_low']:,.2f} | Breakout &gt; ₹{m['high_since_listing']:,.2f}"
+            )
+
+        lines.extend(
+            [
+                "",
+                "<b>📊 Volume &amp; Short-Term Stats</b>",
+                f"• Volume Trend: <b>{html.escape(str(m.get('vol_trend') or 'N/A'))}</b> "
+                f"(Last {m.get('vol_last', 0):,} | Avg {m.get('avg_vol_20d', 0):,} | Day-1 {m.get('vol_day1', 0):,})",
+                f"• Est. Liquidity: ADV ₹{m['adv_cr']:.1f} Cr"
+                + (f" | ATR(14): ₹{m['atr14']:,.2f} ({m['atr_pct']:.1f}%)" if m.get("atr14") is not None else " | ATR(14): Unlocks at 14 sessions"),
+                "",
+                "<i>ℹ️ Full 50D / 200D moving averages and 3Y DNA metrics unlock after 35+ trading sessions.</i>",
+            ]
+        )
+        return "\n".join(lines)
 
     fund = _fetch_yf_fundamentals(sym)
     mb = _load_mb_db_snapshot(sym)

@@ -50,6 +50,126 @@ CORP_ACTION_BLOCK_RE = re.compile(
 SURVEILLANCE_FLAG_RE = re.compile(r"\b(ASM|GSM|ESM|IRP|T2T|BE|BZ|SM|ST)\b", re.IGNORECASE)
 RESTRICTED_SERIES = {"BE", "BZ", "SM", "ST", "IT", "IV"}
 
+_FILING_PREFIX_RE = re.compile(
+    r"^[A-Za-z0-9&\.\-\s]{2,80}?\bhas\s+informed\s+the\s+exchange\s+(?:about|regarding|that)\s+",
+    re.IGNORECASE,
+)
+
+
+def _normalize_filing_key(symbol: str, category: str, headline: str) -> tuple[str, str]:
+    """Normalize (symbol, subject_or_category) key to collapse duplicate NSE/BSE filings."""
+    sym = str(symbol or "").strip().upper()
+    cat_clean = re.sub(r"[^a-z0-9]+", " ", str(category or "").lower()).strip()
+    head_clean = _FILING_PREFIX_RE.sub("", str(headline or "").strip())
+    head_clean = re.sub(r"[^a-z0-9]+", " ", head_clean.lower()).strip()
+    # Prefer normalized category when meaningful (e.g. "resignation of director kmp smp")
+    # so identical regulatory filings with slightly varied boilerplate collapse to 1 entry.
+    norm_subject = cat_clean if len(cat_clean) >= 6 else head_clean[:80]
+    if not norm_subject:
+        norm_subject = head_clean[:80] or "general"
+    return (sym, norm_subject)
+
+
+def _classify_filing_severity(blob: str) -> str:
+    if NEGATIVE_FILING_RE.search(blob):
+        return "NEGATIVE"
+    if POSITIVE_FILING_RE.search(blob):
+        return "POSITIVE"
+    return "INFO"
+
+
+def deduplicate_and_format_filings(
+    announcements: list[dict[str, Any]],
+    max_items: int = 8,
+) -> list[dict[str, Any]]:
+    """
+    Deduplicate NSE/BSE filings per (symbol, normalized_subject_or_category) and enrich each
+    entry with a concise headline snippet (<=100 chars), filing date, attachment link & severity.
+    """
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
+
+    for ann in announcements or []:
+        if not isinstance(ann, dict):
+            continue
+        sym = str(ann.get("symbol") or "").strip().upper()
+        cat = str(ann.get("desc") or ann.get("category") or "").strip()
+        raw_detail = str(ann.get("attchmntText") or ann.get("headline") or "").strip()
+        cleaned_detail = _FILING_PREFIX_RE.sub("", raw_detail).strip()
+        # Pick the most informative snippet (<=100 chars) so e.g. Plant Head vs CEO shows clearly
+        if cleaned_detail and (not cat or len(cleaned_detail) >= len(cat)):
+            best_headline = cleaned_detail
+        else:
+            best_headline = cat or raw_detail
+        snippet = re.sub(r"\s+", " ", best_headline).strip()
+        if len(snippet) > 100:
+            snippet = snippet[:97].rstrip() + "..."
+
+        filing_date = str(ann.get("an_dt") or ann.get("date") or ann.get("sort_date") or ann.get("exchdisstime") or "").strip()
+        att_url = str(ann.get("attchmntFile") or ann.get("pdf_url") or ann.get("attFilePath") or "").strip()
+        if att_url.lower() in ("none", "null", "-"):
+            att_url = ""
+
+        blob = f"{cat} {raw_detail}"
+        severity = _classify_filing_severity(blob)
+
+        key = _normalize_filing_key(sym, cat, raw_detail or cat)
+        record = {
+            "symbol": sym,
+            "category": cat,
+            "headline": snippet,
+            "date": filing_date,
+            "attachment_url": att_url,
+            "severity": severity,
+        }
+
+        if key not in by_key:
+            by_key[key] = record
+            order.append(key)
+        else:
+            existing = by_key[key]
+            # Upgrade entry if the duplicate carries richer headline, URL, date, or higher severity
+            sev_rank = {"NEGATIVE": 2, "POSITIVE": 1, "INFO": 0}
+            if sev_rank.get(severity, 0) > sev_rank.get(existing["severity"], 0):
+                existing["severity"] = severity
+            if len(snippet) > len(existing["headline"]):
+                existing["headline"] = snippet
+            if not existing["attachment_url"] and att_url:
+                existing["attachment_url"] = att_url
+            if not existing["date"] and filing_date:
+                existing["date"] = filing_date
+
+    results = [by_key[k] for k in order]
+    return results[:max_items]
+
+
+def _format_filing_plain(entry: dict[str, Any], prefix: str = "") -> str:
+    """Plain-text filing summary suitable for JSON metadata (active_alerts.json)."""
+    head = entry.get("headline") or entry.get("category") or "Update"
+    dt = entry.get("date") or ""
+    url = entry.get("attachment_url") or ""
+    parts = [f"{prefix}{head}".strip()]
+    if dt:
+        parts.append(f"[{dt}]")
+    if url:
+        parts.append(f"PDF: {url}")
+    return " ".join(parts)
+
+
+def _format_filing_html(text: str) -> str:
+    """Escape filing text safely for Telegram HTML while turning inline 'PDF: https://...' into clickable links."""
+    escaped = html.escape(text)
+
+    def _link_repl(m: re.Match[str]) -> str:
+        raw_url = m.group(1)
+        trimmed = raw_url.rstrip(").,;:")
+        suffix = raw_url[len(trimmed):]
+        if not trimmed:
+            return m.group(0)
+        return f'<a href="{trimmed}">PDF</a>{suffix}'
+
+    return re.sub(r"PDF:\s*(https?://[^\s<>]+)", _link_repl, escaped)
+
 
 def load_long_holdings_symbols(holdings_path: Path | str = ROOT_DIR / "data/long_holdings.csv") -> set[str]:
     """Return symbols held in long_web to prevent same-demat FIFO STCG tax collisions."""
@@ -197,7 +317,15 @@ def run_premarket_shield(
             bse_anns = fetch_bse_announcements(days=2)
             bse_fallback_count = len(bse_anns)
             for ba in bse_anns:
-                announcements.append({"symbol": ba.get("symbol", ""), "desc": ba.get("headline", ""), "attchmntText": ba.get("category", "")})
+                announcements.append(
+                    {
+                        "symbol": ba.get("symbol", ""),
+                        "desc": ba.get("category", "") or ba.get("headline", ""),
+                        "attchmntText": ba.get("headline", ""),
+                        "an_dt": ba.get("date", ""),
+                        "attchmntFile": ba.get("pdf_url", ""),
+                    }
+                )
             if bse_fallback_count > 0:
                 ann_ok = True
         except Exception:
@@ -256,16 +384,13 @@ def run_premarket_shield(
             elif band is not None and band <= 5.0:
                 blocks.append(f"TIGHT_CIRCUIT ({band:.0f}% band)")
 
-        # 4. Overnight / Weekend Filings
-        for ann in ann_by_sym.get(sym, [])[:8]:
-            subj = str(ann.get("desc") or ann.get("attchmntText") or "").strip()
-            detail = str(ann.get("attchmntText") or "").strip()
-            blob = f"{subj} {detail}"
-            snippet = (subj or detail)[:90]
-            if NEGATIVE_FILING_RE.search(blob):
-                blocks.append(f"NEGATIVE_FILING ({snippet})")
-            elif POSITIVE_FILING_RE.search(blob):
-                notes.append(f"Catalyst: {snippet}")
+        # 4. Overnight / Weekend Filings (deduplicated per symbol + normalized subject/category)
+        dedup_filings = deduplicate_and_format_filings(ann_by_sym.get(sym, []), max_items=8)
+        for entry in dedup_filings:
+            if entry["severity"] == "NEGATIVE":
+                blocks.append(_format_filing_plain(entry, prefix="NEGATIVE_FILING: "))
+            elif entry["severity"] == "POSITIVE":
+                notes.append(_format_filing_plain(entry, prefix="Catalyst: "))
 
         return blocks, notes
 
@@ -325,20 +450,20 @@ def run_premarket_shield(
         lines.append("")
         lines.append("<b>⛔ Blocked Watchlist Triggers (Auto-Muted Today)</b>")
         for sym, reason in blocked_alerts:
-            lines.append(f"• <b>{html.escape(sym)}</b>: {html.escape(reason)}")
+            lines.append(f"• <b>{html.escape(sym)}</b>: {_format_filing_html(reason)}")
 
     if clear_alerts:
         lines.append("")
         lines.append("<b>✅ Clear Watchlist Triggers</b>")
         for sym, notes in clear_alerts:
-            extra = f" — <i>{html.escape(' | '.join(notes))}</i>" if notes else ""
+            extra = f" — <i>{_format_filing_html(' | '.join(notes))}</i>" if notes else ""
             lines.append(f"• <b>{html.escape(sym)}</b>{extra}")
 
     if holding_warnings:
         lines.append("")
         lines.append("<b>⚠️ Open Holding Alerts</b>")
         for sym, note in holding_warnings:
-            lines.append(f"• <b>{html.escape(sym)}</b>: {html.escape(note)}")
+            lines.append(f"• <b>{html.escape(sym)}</b>: {_format_filing_html(note)}")
 
     # POLISH_BSE_FILING_SCAN: Dedicated BSE corporate filing check for .BO holdings/watchlist
     bse_notes: list[tuple[str, str]] = []
@@ -350,22 +475,32 @@ def run_premarket_shield(
                 bcore = bsym[:-3].upper()
                 bname = str((desk_items.get(bsym) or {}).get("name") or bcore).upper()
                 name_tok = next((t for t in re.findall(r"[A-Z]{4,}", bname) if t not in ("LIMITED", "INDIA", "INDUSTRIES")), "")
+                matched_bse = []
                 for ba in bse_anns_desk:
                     h_sym = str(ba.get("symbol") or "").upper()
                     h_code = str(ba.get("bse_code") or "").upper()
-                    head = str(ba.get("headline") or "").strip()
                     if (bcore and (bcore == h_code or bcore in h_sym)) or (name_tok and name_tok in h_sym):
-                        if NEGATIVE_FILING_RE.search(head):
-                            bse_notes.append((bsym, f"RISK: {head[:85]}"))
-                        elif POSITIVE_FILING_RE.search(head):
-                            bse_notes.append((bsym, f"Catalyst: {head[:85]}"))
+                        matched_bse.append(
+                            {
+                                "symbol": bsym,
+                                "desc": ba.get("category", "") or ba.get("headline", ""),
+                                "attchmntText": ba.get("headline", ""),
+                                "an_dt": ba.get("date", ""),
+                                "attchmntFile": ba.get("pdf_url", ""),
+                            }
+                        )
+                for entry in deduplicate_and_format_filings(matched_bse, max_items=6):
+                    if entry["severity"] == "NEGATIVE":
+                        bse_notes.append((bsym, _format_filing_plain(entry, prefix="RISK: ")))
+                    elif entry["severity"] == "POSITIVE":
+                        bse_notes.append((bsym, _format_filing_plain(entry, prefix="Catalyst: ")))
         except Exception:
             pass
     if bse_notes:
         lines.append("")
         lines.append("<b>🏛️ BSE (.BO) Personal Desk Filings</b>")
         for bsym, bnote in bse_notes[:6]:
-            lines.append(f"• <b>{html.escape(bsym)}</b>: {html.escape(bnote)}")
+            lines.append(f"• <b>{html.escape(bsym)}</b>: {_format_filing_html(bnote)}")
 
     if open_positions:
         lines.append("")

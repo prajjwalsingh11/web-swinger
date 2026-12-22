@@ -1,7 +1,11 @@
 """24/7 E.V. Telegram Listener Daemon (auto-yields during live_watcher market hours)."""
 from __future__ import annotations
 
-import fcntl
+import argparse
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import json
 import signal
 import sys
@@ -69,18 +73,22 @@ def _load_latest_state() -> dict[str, Any]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="WebSwinger 24/7 E.V. Telegram Listener Daemon")
+    parser.parse_args()
+
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     lock_fh = LOCK_PATH.open("w", encoding="utf-8")
-    try:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("[TG_DAEMON] Another instance is already running; exiting cleanly.")
-        return 0
-    except Exception:
-        pass
+    if fcntl is not None:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("[TG_DAEMON] Another instance is already running; exiting cleanly.")
+            return 0
+        except Exception:
+            pass
 
     lock_fh.write(f"{datetime.now(IST).isoformat()}\n")
     lock_fh.flush()
