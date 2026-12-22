@@ -462,11 +462,8 @@ def _call_gemini_ev(
 
     for model_name in models:
         try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=f"User message: {user_text}",
-                config=gen_cfg,
-            )
+            chat = client.chats.create(model=model_name, config=gen_cfg)
+            resp = chat.send_message(f"User message: {user_text}")
             raw = (getattr(resp, "text", None) or "").strip()
             if raw:
                 return _sanitize_telegram_html(raw, max_len=1200)

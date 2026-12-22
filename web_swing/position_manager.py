@@ -351,3 +351,78 @@ def load_open_positions_rows(positions_path: Path | str) -> list[dict[str, Any]]
             }
         )
     return out
+
+
+def resolve_position_sector(
+    symbol: str,
+    ledger_db: Optional[Path | str] = Path("data/signal_ledger.db"),
+    desk_path: Path | str = Path("data/personal_desk.json"),
+    allow_remote: bool = True,
+) -> str:
+    """
+    Resolve a stock's sector cleanly using:
+      1. Latest non-empty, non-'Unknown' row in signal_ledger.db (signals table),
+      2. Existing repo metadata (personal_desk.json sector, then personal_desk._fetch_yf_fundamentals),
+      3. 'Unknown' only if no source resolves it.
+    """
+    import sqlite3
+
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        return "Unknown"
+
+    def _clean_sector(val: Any) -> str:
+        s = str(val or "").strip()
+        if not s or s.lower() in ("unknown", "n/a", "none", "-"):
+            return ""
+        return s
+
+    # 1. signal_ledger.db latest signal sector
+    if ledger_db is not None:
+        db_path = Path(ledger_db)
+        if db_path.exists():
+            try:
+                conn = sqlite3.connect(str(db_path), timeout=5)
+                try:
+                    row = conn.execute(
+                        "SELECT sector FROM signals "
+                        "WHERE UPPER(symbol) = ? AND sector IS NOT NULL "
+                        "AND TRIM(sector) != '' AND LOWER(TRIM(sector)) != 'unknown' "
+                        "ORDER BY signal_date DESC, id DESC LIMIT 1",
+                        (sym,),
+                    ).fetchone()
+                    if row:
+                        found = _clean_sector(row[0])
+                        if found:
+                            return found
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+    # 2a. Reuse stored sector from personal_desk.json if already fetched
+    try:
+        dp = Path(desk_path)
+        if dp.exists():
+            raw_desk = json.loads(dp.read_text(encoding="utf-8")) or {}
+            it = (raw_desk.get("items") or {}).get(sym)
+            if isinstance(it, dict):
+                found = _clean_sector(it.get("sector"))
+                if found:
+                    return found
+    except Exception:
+        pass
+
+    # 2b. Reuse existing yfinance metadata helper in personal_desk.py
+    if allow_remote:
+        try:
+            from web_swing.personal_desk import _fetch_yf_fundamentals
+
+            fund = _fetch_yf_fundamentals(sym) or {}
+            found = _clean_sector(fund.get("sector"))
+            if found:
+                return found
+        except Exception:
+            pass
+
+    return "Unknown"

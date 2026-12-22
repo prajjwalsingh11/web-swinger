@@ -852,6 +852,34 @@ def evaluate_open_positions(
                     f"ignored outside 15:10-15:25 IST ({now_dt:%H:%M} IST)."
                 )
 
+        # 4. Smart Auto-Trail SL Prompts (read-only suggestion, deduped per milestone per day)
+        if not p_state.get("HARD_SL_FIRED"):
+            try:
+                from web_swing.portfolio_governor import (
+                    evaluate_smart_trail_prompt,
+                    format_smart_trail_prompt_html,
+                )
+                sug = evaluate_smart_trail_prompt(
+                    position=pos,
+                    ltp=ltp,
+                    ema10=quote.get("ema10"),
+                    swing_low_5d=quote.get("swing_low_5d"),
+                    atr14=quote.get("atr14"),
+                )
+                if sug:
+                    sent_keys = p_state.setdefault("trail_prompts_sent", [])
+                    dedup_key = f"{sug['rule']}:{sug['recommended_sl']:.0f}"
+                    if dedup_key not in sent_keys:
+                        sent_keys.append(dedup_key)
+                        msg = format_smart_trail_prompt_html(sug)
+                        print(
+                            f"      -> [POS] {sym}: TRAIL_PROMPT [{sug['rule']}] "
+                            f"-> {sug['suggested_cmd']}"
+                        )
+                        _emit_alert(msg, secrets, dry_run=dry_run, no_telegram=no_telegram)
+            except Exception as exc:
+                print(f"      -> [WARN] Smart trail evaluation failed for {sym}: {exc}")
+
 
 def run_cycle(
     now_dt: datetime,

@@ -176,6 +176,124 @@ def evaluate_time_stops(
     return warnings
 
 
+def evaluate_smart_trail_prompt(
+    position: dict[str, Any],
+    ltp: float,
+    ema10: Optional[float] = None,
+    swing_low_5d: Optional[float] = None,
+    atr14: Optional[float] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Pure, read-only Smart Auto-Trail SL evaluator.
+    Never modifies positions.csv and never lowers an existing hard_sl or trail_sl_eod.
+    Returns a suggestion dict with exact '/sl SYMBOL NEW_HARD_SL NEW_TRAIL_SL' command, or None.
+    """
+    sym = str(position.get("symbol") or "").strip().upper()
+    entry_price = float(position.get("entry_price") or position.get("avg_price") or 0.0)
+    hard_sl = float(position.get("hard_sl") or 0.0)
+    trail_sl = float(position.get("trail_sl_eod") or 0.0)
+    ltp_f = float(ltp or 0.0)
+
+    if not sym or entry_price <= 0 or ltp_f <= 0:
+        return None
+
+    current_effective_sl = max(hard_sl, trail_sl)
+    profit_locked = hard_sl >= entry_price > 0
+
+    if not profit_locked and 0 < hard_sl < entry_price:
+        r_unit = entry_price - hard_sl
+    elif atr14 is not None and float(atr14) > 0:
+        r_unit = max(float(atr14) * 1.5, 0.01)
+    else:
+        r_unit = max(entry_price * 0.06, 0.01)
+
+    min_trigger_sl = current_effective_sl * 1.005 if current_effective_sl > 0 else 0.0
+    candidates: list[tuple[float, str, float, float, str]] = []
+    # tuple: (recommended_sl, rule, new_hard_sl, new_trail_sl, reason)
+
+    # 1. Breakeven Guard (+1R): only when not yet profit-locked
+    if not profit_locked and ltp_f >= entry_price + r_unit:
+        be_sl = round(entry_price * 1.002, 2)
+        if be_sl > min_trigger_sl and be_sl < ltp_f * 0.99:
+            candidates.append(
+                (
+                    be_sl,
+                    "BREAKEVEN_1R",
+                    max(hard_sl, be_sl),
+                    max(trail_sl, be_sl),
+                    f"Reached +1R (LTP ₹{ltp_f:,.2f} ≥ ₹{entry_price + r_unit:,.2f}) — move SL to breakeven + 0.2% friction buffer.",
+                )
+            )
+
+    # 2. Profit Lock (+2R): lock entry + 1R or swing_low_5d (tightest keeping >=2% room below LTP)
+    if ltp_f >= entry_price + 2.0 * r_unit:
+        max_safe_sl = round(ltp_f * 0.98, 2)
+        lock_opts = [round(entry_price + r_unit, 2)]
+        if swing_low_5d is not None and float(swing_low_5d) > 0:
+            lock_opts.append(round(float(swing_low_5d), 2))
+        safe_opts = [c for c in lock_opts if c <= max_safe_sl]
+        lock_sl = max(safe_opts) if safe_opts else min(lock_opts[0], max_safe_sl)
+        if lock_sl > min_trigger_sl:
+            candidates.append(
+                (
+                    lock_sl,
+                    "PROFIT_LOCK_2R",
+                    max(hard_sl, lock_sl),
+                    max(trail_sl, lock_sl),
+                    f"Reached +2R (LTP ₹{ltp_f:,.2f} ≥ ₹{entry_price + 2.0 * r_unit:,.2f}) — lock gains above ₹{lock_sl:,.2f}.",
+                )
+            )
+
+    # 3. MA Trail (10EMA): raise EOD trail only (preserves existing hard catastrophe SL)
+    if ema10 is not None and float(ema10) > 0:
+        ema_val = round(float(ema10), 2)
+        if ema_val > min_trigger_sl and ltp_f > ema_val * 1.01:
+            candidates.append(
+                (
+                    ema_val,
+                    "EMA10_TRAIL",
+                    hard_sl,
+                    max(trail_sl, ema_val),
+                    f"10 EMA (₹{ema_val:,.2f}) climbed >0.5% above current SL (₹{current_effective_sl:,.2f}) with LTP riding above it.",
+                )
+            )
+
+    if not candidates:
+        return None
+
+    # Pick highest valid recommendation; never lower either SL
+    best_sl, rule, new_hard_sl, new_trail_sl, reason = max(candidates, key=lambda c: c[0])
+    new_hard_sl = round(max(hard_sl, new_hard_sl), 2)
+    new_trail_sl = round(max(trail_sl, new_trail_sl), 2)
+
+    return {
+        "symbol": sym,
+        "rule": rule,
+        "profit_locked": profit_locked,
+        "r_unit": round(r_unit, 2),
+        "current_sl": round(current_effective_sl, 2),
+        "recommended_sl": round(best_sl, 2),
+        "new_hard_sl": new_hard_sl,
+        "new_trail_sl": new_trail_sl,
+        "ltp": round(ltp_f, 2),
+        "reason": reason,
+        "suggested_cmd": f"/sl {sym} {new_hard_sl:.2f} {new_trail_sl:.2f}",
+    }
+
+
+def format_smart_trail_prompt_html(suggestion: dict[str, Any]) -> str:
+    """Format a Smart Auto-Trail SL suggestion for Telegram with copy-paste /sl command."""
+    sym = html.escape(str(suggestion.get("symbol") or ""))
+    rule = html.escape(str(suggestion.get("rule") or "TRAIL"))
+    reason = html.escape(str(suggestion.get("reason") or ""))
+    cmd = html.escape(str(suggestion.get("suggested_cmd") or ""))
+    return (
+        f"📈 <b>SMART TRAIL PROMPT: {sym}</b> [{rule}]\n"
+        f"{reason}\n"
+        f"Copy-paste to apply: <code>{cmd}</code>"
+    )
+
+
 def run_cas_reconciliation(
     positions_path: Path = ROOT_DIR / "data/positions.csv",
     desk_path: Path = ROOT_DIR / "data/personal_desk.json",
@@ -184,8 +302,10 @@ def run_cas_reconciliation(
 ) -> dict[str, Any]:
     """
     Post-Closing Auction Session (15:46 IST) EOD check:
-    verifies official post-3:40 PM closes against EOD trail floors on open positions.
+    verifies official post-3:40 PM closes against EOD trail floors on open positions
+    and emits read-only Smart Auto-Trail SL prompts.
     """
+    import pandas as pd
     import yfinance as yf
 
     open_pos = load_open_positions_rows(positions_path) if positions_path.exists() else []
@@ -194,9 +314,10 @@ def run_cas_reconciliation(
 
     if not open_pos and not lt_holds:
         print("[CAS 15:46] No open positions or desk holdings to reconcile.")
-        return {"checked": 0, "breaches": 0}
+        return {"checked": 0, "breaches": 0, "trail_suggestions": 0}
 
     breaches: list[str] = []
+    trail_prompts: list[str] = []
     checked = 0
     for p in open_pos:
         sym = str(p.get("symbol") or "").strip().upper()
@@ -204,24 +325,61 @@ def run_cas_reconciliation(
         if not sym or trail <= 0:
             continue
         try:
-            df = yf.download(to_yf_ticker(sym), period="5d", interval="1d", progress=False, auto_adjust=False)
+            df = yf.download(to_yf_ticker(sym), period="30d", interval="1d", progress=False, auto_adjust=False)
             if df is None or df.empty:
                 continue
-            close_col = df["Close"]
-            last_close = float(close_col.iloc[-1].iloc[0] if hasattr(close_col.iloc[-1], "iloc") else close_col.iloc[-1])
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = [c[0] for c in df.columns]
+            close_s = df["Close"].astype(float).dropna()
+            high_s = df["High"].astype(float).dropna()
+            low_s = df["Low"].astype(float).dropna()
+            if close_s.empty:
+                continue
+            last_close = float(close_s.iloc[-1])
             checked += 1
             if last_close < trail:
                 breaches.append(f"• <b>{html.escape(sym)}</b>: Post-CAS Close ₹{last_close:,.2f} &lt; EOD Trail ₹{trail:,.2f}")
+            else:
+                ema10 = float(close_s.ewm(span=10, adjust=False).mean().iloc[-1]) if len(close_s) >= 10 else None
+                swing_low_5d = float(low_s.tail(5).min()) if len(low_s) >= 5 else None
+                atr14 = None
+                if len(close_s) >= 14 and len(high_s) >= 14 and len(low_s) >= 14:
+                    tr = pd.concat(
+                        [(high_s - low_s), (high_s - close_s.shift(1)).abs(), (low_s - close_s.shift(1)).abs()],
+                        axis=1,
+                    ).max(axis=1)
+                    atr14 = float(tr.tail(14).mean())
+                sug = evaluate_smart_trail_prompt(
+                    position=p,
+                    ltp=last_close,
+                    ema10=ema10,
+                    swing_low_5d=swing_low_5d,
+                    atr14=atr14,
+                )
+                if sug:
+                    trail_prompts.append(
+                        f"• <b>{html.escape(sym)}</b> [{html.escape(sug['rule'])}]: "
+                        f"{html.escape(sug['reason'])}\n  → <code>{html.escape(sug['suggested_cmd'])}</code>"
+                    )
         except Exception:
             continue
 
+    sections: list[str] = []
     if breaches:
-        msg = (
+        sections.append(
             "🔔 <b>15:46 IST POST-CAS EOD CHECK — TRAIL BREACH</b>\n"
             "Official close after SEBI's 3:30–3:40 PM Closing Auction slipped below your EOD trail floor:\n\n"
             + "\n".join(breaches)
             + "\n\nPlan exit or GTT tightening at tomorrow's open."
         )
+    if trail_prompts:
+        sections.append(
+            "📈 <b>Smart Auto-Trail SL Suggestions (Post-CAS 15:46 IST)</b>\n"
+            + "\n".join(trail_prompts)
+        )
+
+    if sections:
+        msg = "\n\n".join(sections)
         if dry_run or no_telegram:
             print(msg)
         else:
@@ -230,12 +388,12 @@ def run_cas_reconciliation(
             if tok and cid:
                 requests.post(
                     f"https://api.telegram.org/bot{tok}/sendMessage",
-                    json={"chat_id": cid, "text": msg, "parse_mode": "HTML"},
+                    json={"chat_id": cid, "text": msg[:4000], "parse_mode": "HTML"},
                     timeout=15,
                 )
     else:
         print(f"[CAS 15:46] Checked {checked} open position(s) — all post-CAS closes above EOD trail.")
-    return {"checked": checked, "breaches": len(breaches)}
+    return {"checked": checked, "breaches": len(breaches), "trail_suggestions": len(trail_prompts)}
 
 
 def build_weekly_postmortem_html(

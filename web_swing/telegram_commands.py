@@ -157,15 +157,34 @@ def _handle_status(
     return "\n".join(lines)
 
 
+def _is_duplicate_fill(
+    row: dict[str, Any],
+    price: float,
+    qty: int,
+    today_str: str,
+) -> bool:
+    """True when an OPEN row matches today's entry_date, exact qty, and entry_price within 0.1%."""
+    row_date = str(row.get("entry_date") or "").strip()[:10]
+    if not row_date or row_date != today_str:
+        return False
+    row_qty = int(round(_to_float(row.get("qty")) or 0))
+    row_px = _to_float(row.get("entry_price")) or 0.0
+    if row_qty != qty or row_px <= 0:
+        return False
+    return abs(row_px - price) / row_px <= 0.001
+
+
 def _handle_buy(
     parts: list[str],
     now_dt: datetime,
     alerts_path: Path,
     positions_path: Path,
+    ledger_db: Optional[Path] = None,
 ) -> str:
     if len(parts) < 4:
         return "Usage: <code>/buy SYMBOL PRICE QTY</code> (e.g. <code>/buy MCX 4185 2</code>)"
 
+    has_force = len(parts) >= 5 and parts[-1].strip().lower() == "force"
     sym = parts[1].strip().upper()
     price = _to_float(parts[2])
     qty_f = _to_float(parts[3])
@@ -173,14 +192,32 @@ def _handle_buy(
     if not sym or price is None or price <= 0 or qty <= 0:
         return "❌ Invalid arguments. Usage: <code>/buy SYMBOL PRICE QTY</code>"
 
+    today_str = f"{now_dt:%Y-%m-%d}"
     comments, rows = read_positions_table(positions_path)
-    already_open = any(
-        str(r.get("symbol") or "").strip().upper() == sym
-        and str(r.get("status") or "").strip().upper() in ("OPEN", "")
-        for r in rows
+    open_row = next(
+        (
+            r
+            for r in rows
+            if str(r.get("symbol") or "").strip().upper() == sym
+            and str(r.get("status") or "").strip().upper() in ("OPEN", "")
+        ),
+        None,
     )
-    if already_open:
-        return f"⚠️ <code>{html.escape(sym)}</code> is already OPEN. Use <code>/add {html.escape(sym)} {price:.2f} {qty}</code> to average/pyramid."
+    if open_row is not None:
+        if _is_duplicate_fill(open_row, price, qty, today_str) and not has_force:
+            return (
+                f"🛑 <b>DUPLICATE FILL BLOCKED: {html.escape(sym)}</b>\n"
+                f"An identical OPEN row already exists for <b>{today_str}</b> "
+                f"({qty} sh @ ₹{float(_to_float(open_row.get('entry_price')) or price):.2f} within ±0.1%). "
+                f"Automatic doubling prevented to protect position sizing.\n\n"
+                f"If this is truly a second identical execution, confirm explicitly with:\n"
+                f"<code>/add {html.escape(sym)} {price:.2f} {qty} force</code>"
+            )
+        return (
+            f"⚠️ <code>{html.escape(sym)}</code> is already OPEN. "
+            f"Use <code>/add {html.escape(sym)} {price:.2f} {qty}"
+            f"{' force' if has_force else ''}</code> to average/pyramid."
+        )
 
     alerts_payload = load_active_alerts_file(alerts_path)
     matched = next(
@@ -196,7 +233,7 @@ def _handle_buy(
         hard_sl = _to_float(matched.get("hard_sl")) or round(price * 0.94, 2)
         trail_sl_eod = _to_float(matched.get("trail_sl_eod")) or round(price * 0.965, 2)
         target_1 = _to_float(matched.get("target_1")) or round(price + 2.0 * (price - hard_sl), 2)
-        sector = str(matched.get("sector") or "Unknown")
+        sector = str(matched.get("sector") or "").strip() or "Unknown"
         src_note = "active_alerts.json"
     else:
         hard_sl = round(price * 0.94, 2)
@@ -205,10 +242,14 @@ def _handle_buy(
         sector = "Unknown"
         src_note = "default 6% SL / 2R T1"
 
+    if not sector or sector.lower() == "unknown":
+        from web_swing.position_manager import resolve_position_sector
+        sector = resolve_position_sector(sym, ledger_db=ledger_db)
+
     rows.append(
         {
             "symbol": sym,
-            "entry_date": f"{now_dt:%Y-%m-%d}",
+            "entry_date": today_str,
             "entry_price": f"{price:.2f}",
             "qty": str(qty),
             "hard_sl": f"{hard_sl:.2f}",
@@ -236,10 +277,12 @@ def _handle_buy(
 def _handle_add(
     parts: list[str],
     positions_path: Path,
+    now_dt: Optional[datetime] = None,
 ) -> str:
     if len(parts) < 4:
         return "Usage: <code>/add SYMBOL PRICE QTY</code> (e.g. <code>/add MCX 4250 1</code>)"
 
+    has_force = len(parts) >= 5 and parts[-1].strip().lower() == "force"
     sym = parts[1].strip().upper()
     add_price = _to_float(parts[2])
     qty_f = _to_float(parts[3])
@@ -259,6 +302,19 @@ def _handle_add(
     )
     if target_row is None:
         return f"⚠️ No OPEN position found for <code>{html.escape(sym)}</code>. Use <code>/buy {html.escape(sym)} {add_price:.2f} {add_qty}</code> first."
+
+    from datetime import timedelta, timezone
+    ref_dt = now_dt or datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    today_str = f"{ref_dt:%Y-%m-%d}"
+    if _is_duplicate_fill(target_row, add_price, add_qty, today_str) and not has_force:
+        old_px_s = _to_float(target_row.get("entry_price")) or add_price
+        return (
+            f"🛑 <b>DUPLICATE ADD BLOCKED: {html.escape(sym)}</b>\n"
+            f"Matches existing OPEN row on <b>{today_str}</b> ({add_qty} sh @ ₹{old_px_s:.2f} within ±0.1%). "
+            f"Blocked to avoid accidental doubling.\n\n"
+            f"If this is genuinely a second identical fill, re-send:\n"
+            f"<code>/add {html.escape(sym)} {add_price:.2f} {add_qty} force</code>"
+        )
 
     old_entry = _to_float(target_row.get("entry_price")) or add_price
     old_qty = int(round(_to_float(target_row.get("qty")) or 0))
@@ -608,9 +664,15 @@ def handle_telegram_command(
             raw_dir=raw_dir,
         )
     if cmd == "/buy":
-        return _handle_buy(parts, now_dt=now_dt, alerts_path=alerts_path, positions_path=positions_path)
+        return _handle_buy(
+            parts,
+            now_dt=now_dt,
+            alerts_path=alerts_path,
+            positions_path=positions_path,
+            ledger_db=ledger_db,
+        )
     if cmd == "/add":
-        return _handle_add(parts, positions_path=positions_path)
+        return _handle_add(parts, positions_path=positions_path, now_dt=now_dt)
     if cmd == "/sell":
         return _handle_sell(parts, now_dt=now_dt, positions_path=positions_path, ledger_db=ledger_db)
     if cmd == "/sl":

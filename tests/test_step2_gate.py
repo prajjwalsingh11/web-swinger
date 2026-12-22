@@ -123,23 +123,31 @@ def test_ev_agent_fallback_iterates_all_models_and_logs_failures(
     captured_http_options: dict[str, object] = {}
     captured_configs: list[object] = []
 
-    class FakeModels:
-        def generate_content(self, model: str, contents: str, config: object):
-            attempted_models.append(model)
-            captured_configs.append(config)
-            if model == "gemini-helium":
+    class FakeChat:
+        def __init__(self, model: str, config: object):
+            self.model = model
+            self.config = config
+
+        def send_message(self, message: str):
+            attempted_models.append(self.model)
+            captured_configs.append(self.config)
+            if self.model == "gemini-helium":
                 raise RuntimeError("503 Service Unavailable")
-            if model == "gemini-3.5-flash-lite":
+            if self.model == "gemini-3.5-flash-lite":
                 raise TimeoutError("Read timed out after 15s")
-            if model == "gemini-4-hydrogen":
+            if self.model == "gemini-4-hydrogen":
                 raise RuntimeError("503 overloaded")
             return types.SimpleNamespace(text="<b>OK from model 4</b>")
+
+    class FakeChats:
+        def create(self, model: str, config: object):
+            return FakeChat(model, config)
 
     class FakeClient:
         def __init__(self, api_key: str, http_options: object = None):
             assert api_key == "fake-test-key"
             captured_http_options["value"] = http_options
-            self.models = FakeModels()
+            self.chats = FakeChats()
 
     dummy_tool = lambda: {"status": "ok"}  # noqa: E731
 

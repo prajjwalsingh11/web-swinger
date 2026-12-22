@@ -357,6 +357,35 @@ def fetch_nse_mainboard_ipos(timeout: int = 15) -> list[dict[str, Any]]:
     return items
 
 
+def resolve_effective_ipo_status(
+    ipo: dict[str, Any],
+    ref_date: Optional[Any] = None,
+) -> str:
+    """
+    Transition IPO lifecycle cleanly based on IST dates:
+      - listing_date < today_ist -> LISTED
+      - close_date < today_ist (not yet listed) -> ALLOTMENT_PENDING
+      - otherwise preserve stored status (e.g., OPEN / UPCOMING / ACTIVE).
+    """
+    if ref_date is None:
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    elif hasattr(ref_date, "strftime"):
+        today_str = ref_date.strftime("%Y-%m-%d")
+    else:
+        today_str = str(ref_date).strip()[:10]
+
+    raw_status = str(ipo.get("status") or "OPEN").strip().upper()
+    close_dt = str(ipo.get("close_date") or "").strip()[:10]
+    list_dt = str(ipo.get("listing_date") or "").strip()[:10]
+
+    if list_dt and re.fullmatch(r"\d{4}-\d{2}-\d{2}", list_dt) and list_dt < today_str:
+        return "LISTED"
+    if close_dt and re.fullmatch(r"\d{4}-\d{2}-\d{2}", close_dt) and close_dt < today_str:
+        if raw_status != "LISTED":
+            return "ALLOTMENT_PENDING"
+    return raw_status
+
+
 def sync_ipos_to_db(db_path: Path = DEFAULT_IPO_DB) -> int:
     """Sync live NSE Mainboard IPOs into SQLite and record daily Expected Gains snapshots up to T-1."""
     conn = init_ipo_db(db_path)
@@ -433,25 +462,49 @@ def sync_ipos_to_db(db_path: Path = DEFAULT_IPO_DB) -> int:
                         """,
                         (it["ipo_key"], today_str, float(row["expected_gain_rs"]), float(row["expected_gain_pct"]), float(row["qib_sub"])),
                     )
+        # Reconcile lifecycle status for any closed/listed rows already in DB
+        all_rows = [dict(r) for r in conn.execute("SELECT ipo_key, status, close_date, listing_date FROM ipos").fetchall()]
+        for r in all_rows:
+            eff_status = resolve_effective_ipo_status(r, ref_date=today_str)
+            if eff_status != str(r.get("status") or "").strip().upper():
+                conn.execute(
+                    "UPDATE ipos SET status = ?, updated_at = ? WHERE ipo_key = ?",
+                    (eff_status, now_str, r["ipo_key"]),
+                )
         conn.commit()
         return len(fetched)
     finally:
         conn.close()
 
 
-def evaluate_ipo_opinion(ipo: dict[str, Any]) -> tuple[str, str]:
+def evaluate_ipo_opinion(
+    ipo: dict[str, Any],
+    ref_date: Optional[Any] = None,
+) -> tuple[str, str]:
     """
     Core Apply / Avoid opinion engine:
+      - Closed IPO (close_date < today_ist, not yet listed) -> ALLOTMENT_PENDING summary
       - Expected Gains fetched & < 10% -> HIGH RISK / AVOID
       - Strong QIB (>= 25x) + Expected Gains >= 20% -> APPLY (even if trailing sales look laggy)
       - Moderate Expected Gains (10-20%) -> SELECTIVE / WATCH QIB ON DAY 3
     """
+    eff_status = resolve_effective_ipo_status(ipo, ref_date=ref_date)
     fetched_eg = bool(ipo.get("expected_gains_fetched")) or float(ipo.get("expected_gain_pct") or 0.0) != 0.0
     exp_pct = float(ipo.get("expected_gain_pct") or 0.0)
     qib = float(ipo.get("qib_sub") or 0.0)
+    tot = float(ipo.get("total_sub") or 0.0)
     anchors = json.loads(ipo.get("anchor_qibs_json") or "[]")
     fund = json.loads(ipo.get("fundamentals_json") or "{}")
     rev_g = fund.get("rev_growth_pct")
+
+    if eff_status == "ALLOTMENT_PENDING":
+        list_dt = str(ipo.get("listing_date") or "").strip()
+        list_note = f" (listing {list_dt})" if list_dt else ""
+        eg_note = f" | Expected Gains {exp_pct:.1f}%" if fetched_eg else ""
+        return (
+            "⏳ ALLOTMENT PENDING (Bidding Closed)",
+            f"Bidding closed — awaiting allotment{list_note}. Final subscription: QIB {qib:.1f}x | Total {tot:.1f}x{eg_note}.",
+        )
 
     if fetched_eg and exp_pct < 10.0:
         return (
@@ -738,8 +791,9 @@ def generate_expected_gains_chart(
     return out_path
 
 
-def format_ipo_card_html(ipo: dict[str, Any]) -> str:
-    opinion_tag, opinion_why = evaluate_ipo_opinion(ipo)
+def format_ipo_card_html(ipo: dict[str, Any], ref_date: Optional[Any] = None) -> str:
+    eff_status = resolve_effective_ipo_status(ipo, ref_date=ref_date)
+    opinion_tag, opinion_why = evaluate_ipo_opinion(ipo, ref_date=ref_date)
     anchors = json.loads(ipo.get("anchor_qibs_json") or "[]")
     fund = json.loads(ipo.get("fundamentals_json") or "{}")
     fetched_eg = bool(ipo.get("expected_gains_fetched")) or float(ipo.get("expected_gain_pct") or 0.0) != 0.0
@@ -755,7 +809,7 @@ def format_ipo_card_html(ipo: dict[str, Any]) -> str:
         else "TBA"
     )
     lines = [
-        f"🏛️ <b>MAINBOARD IPO: {html.escape(str(ipo['name']))}</b> ({html.escape(str(ipo.get('status') or 'OPEN'))})",
+        f"🏛️ <b>MAINBOARD IPO: {html.escape(str(ipo['name']))}</b> ({html.escape(eff_status)})",
         f"<b>Verdict:</b> {opinion_tag}",
         opinion_why,
         "",
